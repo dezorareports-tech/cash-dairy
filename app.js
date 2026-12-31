@@ -472,7 +472,7 @@ function renderDebts() {
         <div class="debt-col"><span class="debt-col-label">${receive ? 'Received' : 'Given'}</span>
           <span class="debt-col-value">${money(d.paid)}</span></div>
         <div class="debt-col"><span class="debt-col-label">Balance</span>
-          <span class="debt-col-value ${d.settled ? 'green' : receive ? 'green' : 'red'}">${money(Math.max(0, d.balance))}</span></div>
+          <span class="debt-col-value ${receive ? 'green' : 'red'}">${money(Math.max(0, d.balance))}</span></div>
       </div>
       <div class="progress ${receive ? '' : 'red-bar'}"><div style="width:${d.progress}%"></div></div>
       <div class="debt-actions">
@@ -606,9 +606,11 @@ function renderPersonDetail(id) {
   const entries = state.debtEntries.filter((e) => e.personId === id)
     .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.created || 0) - (a.created || 0)));
   const owed = person.direction === 'owed_to_me';
+  const meta = [d.date ? fmtShortDate(d.date) : '', d.note].filter(Boolean).join(' · ');
   return `
   ${backHeader(person.name, owed ? 'To receive' : 'To give')}
   <div class="card">
+    ${meta ? `<div class="debt-meta" style="margin:0 0 12px">${esc(meta)}</div>` : ''}
     <div class="stat-label">${owed ? 'Still to receive' : 'Still to give'}</div>
     <div class="detail-amount ${owed ? 'green' : 'red'}">${money(Math.max(0, out))}</div>
     <div class="debt-cols" style="margin-top:10px">
@@ -621,10 +623,13 @@ function renderPersonDetail(id) {
     </div>
     <div class="progress ${owed ? '' : 'red-bar'}"><div style="width:${d.progress}%"></div></div>
   </div>
-  <div class="btn-row">
-    <button class="btn" data-action="debt-add-payment" data-id="${id}">Add payment</button>
-    <button class="btn dark" data-action="debt-entry" data-id="${id}" data-kind="added">${owed ? 'Give more' : 'Borrow more'}</button>
+  <div class="debt-actions" style="margin:0 2px">
+    ${d.settled
+      ? '<span class="settled-tag">✓ Settled</span>'
+      : `<button class="btn debt-pay-btn" data-action="debt-add-payment" data-id="${id}">Add payment</button>`}
+    <button class="text-btn" data-action="debt-history" data-id="${id}">History</button>
   </div>
+  <button class="btn dark" data-action="debt-entry" data-id="${id}" data-kind="added">${owed ? 'Give more' : 'Borrow more'}</button>
   <div class="section-head"><h2>History</h2></div>
   ${entries.length ? entries.map((e) => {
     const label = owed
