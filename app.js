@@ -1,0 +1,1410 @@
+'use strict';
+/* Cash Dairy — personal finance. All data stays on this device (localStorage). */
+
+const STORAGE_KEY = 'cashDairy.v1';
+const INCOME_CATEGORIES = ['Salary', 'Business', 'Interest', 'Gift', 'Other'];
+const EXPENSE_CATEGORIES = ['Food', 'Travel', 'Shopping', 'Bills', 'Rent', 'Health', 'Education', 'Entertainment', 'Other'];
+const CATEGORY_ICONS = {
+  Salary: '💼', Business: '🏪', Interest: '📈', Gift: '🎁', Other: '✨',
+  Food: '🍽️', Travel: '🚌', Shopping: '🛍️', Bills: '🧾', Rent: '🏠',
+  Health: '💊', Education: '🎓', Entertainment: '🎬', Transfer: '⇄'
+};
+
+function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
+}
+function todayISO(d) {
+  const t = d ? new Date(d) : new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return t.getFullYear() + '-' + p(t.getMonth() + 1) + '-' + p(t.getDate());
+}
+function parseISO(iso) {
+  const [y, m, d] = String(iso).split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1);
+}
+function fmtDate(iso) {
+  if (!iso) return '';
+  const d = parseISO(iso);
+  const p = (n) => String(n).padStart(2, '0');
+  return p(d.getDate()) + '/' + p(d.getMonth() + 1) + '/' + d.getFullYear();
+}
+function addMonths(date, n) {
+  const d = new Date(date.getFullYear(), date.getMonth() + n, 1);
+  const last = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  d.setDate(Math.min(date.getDate(), last));
+  return d;
+}
+function inr(amount) {
+  const n = Number(amount) || 0;
+  return '₹' + n.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+}
+function round2(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+
+function defaultState() {
+  return {
+    accounts: [{ id: 'cash', name: 'Cash', type: 'cash', opening: 0, isDefault: true, created: Date.now() }],
+    transactions: [],
+    persons: [],
+    debtEntries: [],
+    loans: [],
+    loanPayments: [],
+    settings: { hideBalances: false, reminders: true, pinHash: null }
+  };
+}
+
+/* ---------- Calculations (pure, unit-tested) ---------- */
+
+function debtEntryAccountEffect(state, entry) {
+  // Returns signed effect on the linked account balance.
+  const person = state.persons.find((p) => p.id === entry.personId);
+  if (!person || !entry.accountId) return 0;
+  const amt = Number(entry.amount) || 0;
+  if (person.direction === 'owed_to_me') {
+    return entry.kind === 'added' ? -amt : amt; // give more / receive payment
+  }
+  return entry.kind === 'added' ? amt : -amt; // borrow more / repay
+}
+
+function accountBalance(state, accountId) {
+  const acc = state.accounts.find((a) => a.id === accountId);
+  if (!acc) return 0;
+  let bal = Number(acc.opening) || 0;
+  for (const t of state.transactions) {
+    const amt = Number(t.amount) || 0;
+    if (t.type === 'income' && t.accountId === accountId) bal += amt;
+    else if (t.type === 'expense' && t.accountId === accountId) bal -= amt;
+    else if (t.type === 'transfer') {
+      if (t.accountId === accountId) bal -= amt;
+      if (t.toAccountId === accountId) bal += amt;
+    }
+  }
+  for (const e of state.debtEntries) {
+    if (e.accountId === accountId) bal += debtEntryAccountEffect(state, e);
+  }
+  for (const p of state.loanPayments) {
+    if (p.accountId === accountId) bal -= Number(p.amount) || 0;
+  }
+  return round2(bal);
+}
+
+function totals(state) {
+  let cash = 0, banks = 0;
+  for (const a of state.accounts) {
+    const b = accountBalance(state, a.id);
+    if (a.type === 'cash') cash += b; else banks += b;
+  }
+  return { cash: round2(cash), banks: round2(banks), total: round2(cash + banks) };
+}
+
+function monthSummary(state, refDate) {
+  const ref = refDate ? parseISO(refDate) : new Date();
+  const key = ref.getFullYear() + '-' + String(ref.getMonth() + 1).padStart(2, '0');
+  let income = 0, expense = 0;
+  const byCategory = {};
+  for (const t of state.transactions) {
+    if (!String(t.date).startsWith(key)) continue;
+    if (t.type === 'income') income += Number(t.amount) || 0;
+    else if (t.type === 'expense') {
+      expense += Number(t.amount) || 0;
+      byCategory[t.category] = (byCategory[t.category] || 0) + (Number(t.amount) || 0);
+    }
+  }
+  let topCategory = null, topAmount = 0;
+  for (const [cat, amt] of Object.entries(byCategory)) {
+    if (amt > topAmount) { topAmount = amt; topCategory = cat; }
+  }
+  return { income: round2(income), expense: round2(expense), topCategory, topAmount: round2(topAmount) };
+}
+
+function personOutstanding(state, personId) {
+  const person = state.persons.find((p) => p.id === personId);
+  if (!person) return 0;
+  let out = Number(person.opening) || 0;
+  for (const e of state.debtEntries) {
+    if (e.personId !== personId) continue;
+    out += e.kind === 'added' ? (Number(e.amount) || 0) : -(Number(e.amount) || 0);
+  }
+  return round2(out);
+}
+
+function debtTotals(state) {
+  let owedToMe = 0, iOwe = 0;
+  for (const p of state.persons) {
+    const out = personOutstanding(state, p.id);
+    if (p.direction === 'owed_to_me') owedToMe += out; else iOwe += out;
+  }
+  return { owedToMe: round2(owedToMe), iOwe: round2(iOwe) };
+}
+
+function loanPaidCount(state, loan) {
+  const paid = state.loanPayments.filter((p) => p.loanId === loan.id && p.kind === 'emi').length;
+  return (Number(loan.paidInstalments) || 0) + paid;
+}
+function goldPrincipalOutstanding(state, loan) {
+  const repaid = state.loanPayments
+    .filter((p) => p.loanId === loan.id && p.kind === 'principal')
+    .reduce((s, p) => s + (Number(p.amount) || 0), 0);
+  return round2(Math.max(0, (Number(loan.principal) || 0) - repaid));
+}
+function goldMonthlyInterest(state, loan) {
+  return round2(goldPrincipalOutstanding(state, loan) * (Number(loan.interestRate) || 0) / 1200);
+}
+function firstDueDate(loan) {
+  const start = parseISO(loan.startDate);
+  const dueDay = Math.min(31, Math.max(1, Number(loan.dueDay) || start.getDate()));
+  const candidate = new Date(start.getFullYear(), start.getMonth(), 1);
+  const last = new Date(candidate.getFullYear(), candidate.getMonth() + 1, 0).getDate();
+  candidate.setDate(Math.min(dueDay, last));
+  if (candidate < start) return addMonths(candidate, 1);
+  return candidate;
+}
+function loanNextDue(state, loan) {
+  if (loan.type === 'gold') {
+    if (goldPrincipalOutstanding(state, loan) <= 0) return null;
+    const interestPaid = state.loanPayments.filter((p) => p.loanId === loan.id && p.kind === 'interest').length;
+    return addMonths(parseISO(loan.startDate), interestPaid + 1);
+  }
+  const total = Number(loan.totalInstalments) || 0;
+  const paid = loanPaidCount(state, loan);
+  if (total > 0 && paid >= total) return null;
+  return addMonths(firstDueDate(loan), paid);
+}
+function loanRemaining(state, loan) {
+  if (loan.type === 'gold') {
+    return { instalments: null, amount: goldPrincipalOutstanding(state, loan) };
+  }
+  const total = Number(loan.totalInstalments) || 0;
+  const paid = loanPaidCount(state, loan);
+  const remaining = total > 0 ? Math.max(0, total - paid) : null;
+  return {
+    instalments: remaining,
+    amount: remaining === null ? null : round2(remaining * (Number(loan.emiAmount) || 0))
+  };
+}
+function upcomingDues(state, today) {
+  const t = today ? parseISO(today) : parseISO(todayISO());
+  const list = [];
+  for (const loan of state.loans) {
+    const due = loanNextDue(state, loan);
+    if (!due) continue;
+    const amount = loan.type === 'gold' ? goldMonthlyInterest(state, loan) : (Number(loan.emiAmount) || 0);
+    list.push({ loan, due, dueISO: todayISO(due), amount, overdue: due < t });
+  }
+  list.sort((a, b) => a.due - b.due);
+  return list;
+}
+
+/* Auto-deduct due EMI / vehicle / gold-interest payments from linked accounts.
+   Idempotent: each period is keyed, and paid-count advancement moves the next due. */
+function runAutoDeduct(state, today) {
+  const t = today ? parseISO(today) : parseISO(todayISO());
+  let created = 0;
+  for (const loan of state.loans) {
+    if (!loan.linkedAccountId) continue;
+    if (!state.accounts.some((a) => a.id === loan.linkedAccountId)) continue;
+    let guard = 0;
+    while (guard++ < 120) {
+      const due = loanNextDue(state, loan);
+      if (!due || due > t) break;
+      const dueISO = todayISO(due);
+      const periodKey = loan.id + ':' + dueISO;
+      if (state.loanPayments.some((p) => p.periodKey === periodKey)) break;
+      const isGold = loan.type === 'gold';
+      const amount = isGold ? goldMonthlyInterest(state, loan) : (Number(loan.emiAmount) || 0);
+      if (amount <= 0) break;
+      state.loanPayments.push({
+        id: uid(), loanId: loan.id, kind: isGold ? 'interest' : 'emi',
+        amount, date: dueISO, accountId: loan.linkedAccountId,
+        auto: true, periodKey, note: 'Auto-deduct', created: Date.now()
+      });
+      created++;
+    }
+  }
+  return created;
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    defaultState, accountBalance, totals, monthSummary, personOutstanding,
+    debtTotals, loanPaidCount, goldPrincipalOutstanding, goldMonthlyInterest,
+    loanNextDue, loanRemaining, upcomingDues, runAutoDeduct, todayISO, fmtDate
+  };
+}
+
+/* ---------- App state / persistence (browser only) ---------- */
+let state = defaultState();
+let view = { tab: 'home', detail: null }; // detail: {kind:'account'|'person'|'loan'|'settings', id}
+let debtTab = 'owed_to_me';
+let locked = false;
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.accounts)) {
+        state = Object.assign(defaultState(), parsed);
+        state.settings = Object.assign(defaultState().settings, parsed.settings || {});
+      }
+    }
+  } catch (e) { /* start fresh */ }
+  if (!state.accounts.length) state.accounts = defaultState().accounts;
+}
+function saveState() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { toast('Could not save on this phone'); }
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+function money(amount) {
+  return state.settings.hideBalances ? '₹ ••••' : inr(amount);
+}
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2400);
+}
+function accountName(id) {
+  const a = state.accounts.find((x) => x.id === id);
+  return a ? a.name : '';
+}
+function greeting() {
+  const h = new Date().getHours();
+  if (h < 12) return 'Good morning';
+  if (h < 17) return 'Good afternoon';
+  return 'Good evening';
+}
+function fullDate() {
+  return new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+}
+function monthLabel() {
+  return new Date().toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+}
+
+function activityFeed() {
+  const items = [];
+  for (const t of state.transactions) {
+    items.push({ kind: 'transaction', date: t.date, created: t.created || 0, ref: t });
+  }
+  for (const e of state.debtEntries) {
+    items.push({ kind: 'debt', date: e.date, created: e.created || 0, ref: e });
+  }
+  for (const p of state.loanPayments) {
+    items.push({ kind: 'loan', date: p.date, created: p.created || 0, ref: p });
+  }
+  items.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.created - a.created));
+  return items;
+}
+
+function activityRow(item) {
+  if (item.kind === 'transaction') {
+    const t = item.ref;
+    if (t.type === 'transfer') {
+      return `<button class="row-card" data-action="edit-transaction" data-id="${t.id}">
+        <span class="avatar">⇄</span>
+        <span class="row-main"><span class="row-title">Transfer</span>
+        <span class="row-sub">${esc(accountName(t.accountId))} → ${esc(accountName(t.toAccountId))} · ${fmtDate(t.date)}${t.note ? ' · ' + esc(t.note) : ''}</span></span>
+        <span class="row-amount">${money(t.amount)}</span></button>`;
+    }
+    const inc = t.type === 'income';
+    return `<button class="row-card" data-action="edit-transaction" data-id="${t.id}">
+      <span class="avatar ${inc ? 'green-bg' : 'red-bg'}">${CATEGORY_ICONS[t.category] || '✨'}</span>
+      <span class="row-main"><span class="row-title">${esc(t.category)}</span>
+      <span class="row-sub">${esc(accountName(t.accountId))} · ${fmtDate(t.date)}${t.note ? ' · ' + esc(t.note) : ''}</span></span>
+      <span class="row-amount ${inc ? 'green' : 'red'}">${inc ? '+' : '−'}${money(t.amount)}</span></button>`;
+  }
+  if (item.kind === 'debt') {
+    const e = item.ref;
+    const person = state.persons.find((p) => p.id === e.personId);
+    if (!person) return '';
+    const label = person.direction === 'owed_to_me'
+      ? (e.kind === 'added' ? 'Gave to ' : 'Received from ')
+      : (e.kind === 'added' ? 'Borrowed from ' : 'Paid to ');
+    return `<button class="row-card" data-action="open-person" data-id="${person.id}">
+      <span class="avatar blue-bg">👤</span>
+      <span class="row-main"><span class="row-title">${label}${esc(person.name)}</span>
+      <span class="row-sub">${fmtDate(e.date)}${e.accountId ? ' · ' + esc(accountName(e.accountId)) : ''}${e.note ? ' · ' + esc(e.note) : ''}</span></span>
+      <span class="row-amount">${money(e.amount)}</span></button>`;
+  }
+  const p = item.ref;
+  const loan = state.loans.find((l) => l.id === p.loanId);
+  if (!loan) return '';
+  const kindLabel = p.kind === 'interest' ? 'Interest' : p.kind === 'principal' ? 'Principal' : 'EMI';
+  return `<button class="row-card" data-action="open-loan" data-id="${loan.id}">
+    <span class="avatar ${loan.type === 'gold' ? 'gold-bg' : 'blue-bg'}">${loan.type === 'gold' ? '🪙' : loan.type === 'vehicle' ? '🚗' : '🏦'}</span>
+    <span class="row-main"><span class="row-title">${esc(loan.name)} · ${kindLabel}</span>
+    <span class="row-sub">${fmtDate(p.date)}${p.auto ? ' · Auto-deduct' : ''}${p.accountId ? ' · ' + esc(accountName(p.accountId)) : ''}</span></span>
+    <span class="row-amount red">−${money(p.amount)}</span></button>`;
+}
+
+function dueTag(dueISO) {
+  const today = todayISO();
+  if (dueISO < today) return '<span class="due-tag overdue">Overdue</span>';
+  if (dueISO === today) return '<span class="due-tag">Due today</span>';
+  return '';
+}
+
+function renderHome() {
+  const t = totals(state);
+  const m = monthSummary(state);
+  const dues = state.settings.reminders ? upcomingDues(state).slice(0, 3) : [];
+  const feed = activityFeed().slice(0, 8);
+  return `
+  <div class="topbar">
+    <div><h1>${greeting()}</h1><div class="sub">${fullDate()}</div></div>
+    <div class="top-actions">
+      <button class="icon-btn" data-action="toggle-hide" aria-label="Hide or show balances">${state.settings.hideBalances ? '🙈' : '👁️'}</button>
+      <button class="icon-btn" data-action="open-settings" aria-label="Settings">⚙️</button>
+    </div>
+  </div>
+  <div class="card hero">
+    <div class="label">Total balance</div>
+    <div class="amount">${money(t.total)}</div>
+    <div class="pills"><span class="pill">Cash ${money(t.cash)}</span><span class="pill">Banks ${money(t.banks)}</span></div>
+  </div>
+  <div class="card">
+    <div class="section-head" style="margin:0 0 14px"><h2>${monthLabel()}</h2></div>
+    <div class="month-grid">
+      <div class="month-item"><div class="stat-label"><span class="arrow-ic g">↓</span>Income</div>
+        <div class="stat-value green">${money(m.income)}</div></div>
+      <div class="month-item"><div class="stat-label"><span class="arrow-ic r">↑</span>Expense</div>
+        <div class="stat-value red">${money(m.expense)}</div></div>
+    </div>
+    ${m.topCategory
+      ? `<div class="sub" style="margin-top:14px">Top expense: <b style="color:var(--text)">${esc(m.topCategory)}</b> · ${money(m.topAmount)}</div>`
+      : '<div class="sub" style="margin-top:14px">No expenses yet this month</div>'}
+  </div>
+  ${dues.length ? `
+  <div class="section-head"><h2>Upcoming dues</h2></div>
+  ${dues.map((d) => `
+    <button class="row-card" data-action="open-loan" data-id="${d.loan.id}">
+      <span class="avatar ${d.loan.type === 'gold' ? 'gold-bg' : 'blue-bg'}">${d.loan.type === 'gold' ? '🪙' : d.loan.type === 'vehicle' ? '🚗' : '🏦'}</span>
+      <span class="row-main"><span class="row-title">${esc(d.loan.name)}</span>
+      <span class="row-sub">Due ${fmtDate(d.dueISO)}</span></span>
+      ${dueTag(d.dueISO)}
+      <span class="row-amount">${money(d.amount)}</span>
+    </button>`).join('')}` : ''}
+  <div class="section-head"><h2>Accounts</h2><span class="count">${state.accounts.length} total</span></div>
+  ${state.accounts.map((a) => `
+    <button class="row-card" data-action="open-account" data-id="${a.id}">
+      <span class="avatar">${a.type === 'cash' ? '💵' : '🏦'}</span>
+      <span class="row-main"><span class="row-title">${esc(a.name)}</span>
+      <span class="row-sub">${a.type === 'cash' ? 'Cash' : 'Bank'}</span></span>
+      <span class="row-amount">${money(accountBalance(state, a.id))}</span><span class="chev">›</span>
+    </button>`).join('')}
+  <div class="section-head"><h2>Recent activity</h2></div>
+  ${feed.length ? feed.map(activityRow).join('')
+    : '<div class="card empty"><div class="big">🧾</div><h3>Nothing yet</h3><p>Add income, expenses or debt entries — everything shows up here.</p></div>'}
+  `;
+}
+
+function renderDebts() {
+  const dt = debtTotals(state);
+  const people = state.persons.filter((p) => p.direction === debtTab);
+  return `
+  <div class="topbar"><div><h1>Debts</h1><div class="sub">Track who owes whom</div></div></div>
+  <div class="grid2">
+    <div class="card"><div class="stat-label">Owed to me</div><div class="stat-value green">${money(dt.owedToMe)}</div></div>
+    <div class="card"><div class="stat-label">I owe others</div><div class="stat-value red">${money(dt.iOwe)}</div></div>
+  </div>
+  <div class="segmented">
+    <button data-action="debt-tab" data-id="owed_to_me" class="${debtTab === 'owed_to_me' ? 'active green-t' : ''}">Owed to me</button>
+    <button data-action="debt-tab" data-id="i_owe" class="${debtTab === 'i_owe' ? 'active red-t' : ''}">I owe others</button>
+  </div>
+  ${people.length ? people.map((p) => {
+    const out = personOutstanding(state, p.id);
+    return `<button class="row-card" data-action="open-person" data-id="${p.id}">
+      <span class="avatar ${p.direction === 'owed_to_me' ? 'green-bg' : 'red-bg'}">👤</span>
+      <span class="row-main"><span class="row-title">${esc(p.name)}</span>
+      <span class="row-sub">${out <= 0 ? 'Settled' : p.direction === 'owed_to_me' ? 'Owes you' : 'You owe'}</span></span>
+      <span class="row-amount ${p.direction === 'owed_to_me' ? 'green' : 'red'}">${money(out)}</span><span class="chev">›</span>
+    </button>`;
+  }).join('')
+  : `<div class="card empty"><div class="big">🤝</div>
+      <h3>${debtTab === 'owed_to_me' ? 'No one owes you yet' : 'You don’t owe anyone'}</h3>
+      <p>Add a person to start tracking.</p>
+      <button class="btn small" data-action="add-person">Add person</button></div>`}
+  `;
+}
+
+function loanIcon(loan) { return loan.type === 'gold' ? '🪙' : loan.type === 'vehicle' ? '🚗' : '🏦'; }
+function loanTypeLabel(loan) {
+  return loan.type === 'gold' ? 'Gold loan' : loan.type === 'vehicle' ? 'Vehicle loan' : 'Monthly EMI';
+}
+function monthlyOutflow() {
+  let sum = 0, active = 0;
+  for (const loan of state.loans) {
+    const rem = loanRemaining(state, loan);
+    const isActive = loan.type === 'gold' ? rem.amount > 0 : (rem.instalments === null || rem.instalments > 0);
+    if (!isActive) continue;
+    active++;
+    sum += loan.type === 'gold' ? goldMonthlyInterest(state, loan) : (Number(loan.emiAmount) || 0);
+  }
+  return { sum: round2(sum), active };
+}
+
+function renderLoans() {
+  const mo = monthlyOutflow();
+  const dues = upcomingDues(state);
+  return `
+  <div class="topbar"><div><h1>Loans</h1><div class="sub">EMI, gold &amp; vehicle loans</div></div></div>
+  <div class="grid2">
+    <div class="card"><div class="stat-label">Monthly outflow</div><div class="stat-value">${money(mo.sum)}</div></div>
+    <div class="card"><div class="stat-label">Active loans</div><div class="stat-value">${mo.active}</div></div>
+  </div>
+  <div class="section-head"><h2>Upcoming</h2></div>
+  ${dues.length ? dues.map((d) => `
+    <button class="row-card" data-action="open-loan" data-id="${d.loan.id}">
+      <span class="avatar ${d.loan.type === 'gold' ? 'gold-bg' : 'blue-bg'}">${loanIcon(d.loan)}</span>
+      <span class="row-main"><span class="row-title">${esc(d.loan.name)}</span>
+      <span class="row-sub">${loanTypeLabel(d.loan)} · Due ${fmtDate(d.dueISO)}</span></span>
+      ${dueTag(d.dueISO)}
+      <span class="row-amount">${money(d.amount)}</span>
+    </button>`).join('')
+  : '<div class="card empty"><div class="big">🏦</div><h3>No loans yet</h3><p>Add a loan to see upcoming payments and due dates.</p></div>'}
+  ${state.loans.length ? `
+  <div class="section-head"><h2>All loans</h2><span class="count">${state.loans.length} total</span></div>
+  ${state.loans.map((loan) => {
+    const rem = loanRemaining(state, loan);
+    const sub = loan.type === 'gold'
+      ? `Principal outstanding ${money(rem.amount)} · Interest ${money(goldMonthlyInterest(state, loan))}/month`
+      : rem.instalments === null
+        ? `${loanPaidCount(state, loan)} instalments paid`
+        : `${rem.instalments} instalments left · ${money(rem.amount)}`;
+    return `<button class="row-card" data-action="open-loan" data-id="${loan.id}">
+      <span class="avatar ${loan.type === 'gold' ? 'gold-bg' : 'blue-bg'}">${loanIcon(loan)}</span>
+      <span class="row-main"><span class="row-title">${esc(loan.name)}</span>
+      <span class="row-sub">${loanTypeLabel(loan)} · ${sub}</span></span>
+      <span class="chev">›</span>
+    </button>`;
+  }).join('')}` : ''}
+  `;
+}
+
+function renderAccounts() {
+  const t = totals(state);
+  return `
+  <div class="topbar"><div><h1>Accounts</h1><div class="sub">Cash &amp; bank balances</div></div></div>
+  <div class="card hero">
+    <div class="label">Total balance</div>
+    <div class="amount">${money(t.total)}</div>
+    <div class="pills"><span class="pill">Cash ${money(t.cash)}</span><span class="pill">Banks ${money(t.banks)}</span></div>
+  </div>
+  ${state.accounts.map((a) => `
+    <button class="row-card" data-action="open-account" data-id="${a.id}">
+      <span class="avatar">${a.type === 'cash' ? '💵' : '🏦'}</span>
+      <span class="row-main"><span class="row-title">${esc(a.name)}</span>
+      <span class="row-sub">${a.type === 'cash' ? 'Cash account' : 'Bank account'}</span></span>
+      <span class="row-amount">${money(accountBalance(state, a.id))}</span><span class="chev">›</span>
+    </button>`).join('')}
+  <button class="btn" data-action="add-account">Add account</button>
+  <button class="btn dark" data-action="transfer">⇄ Transfer between accounts</button>
+  `;
+}
+
+function backHeader(title, sub) {
+  return `<div class="back-row">
+    <button class="icon-btn" data-action="back" aria-label="Back">←</button>
+    <div><h1 style="font-size:22px">${esc(title)}</h1>${sub ? `<div class="sub">${esc(sub)}</div>` : ''}</div>
+  </div>`;
+}
+
+function renderAccountDetail(id) {
+  const acc = state.accounts.find((a) => a.id === id);
+  if (!acc) { view.detail = null; return renderAccounts(); }
+  const txns = activityFeed().filter((item) => {
+    const r = item.ref;
+    return r.accountId === id || r.toAccountId === id;
+  });
+  return `
+  ${backHeader(acc.name, acc.type === 'cash' ? 'Cash account' : 'Bank account')}
+  <div class="card">
+    <div class="stat-label">Balance</div>
+    <div class="detail-amount">${money(accountBalance(state, id))}</div>
+    <div class="sub">Opening balance ${money(acc.opening)}</div>
+  </div>
+  <div class="btn-row">
+    <button class="btn" data-action="add-income" data-id="${id}">Add income</button>
+    <button class="btn dark" data-action="add-expense" data-id="${id}">Add expense</button>
+  </div>
+  <div class="section-head"><h2>Transactions</h2></div>
+  ${txns.length ? txns.map(activityRow).join('')
+    : '<div class="card empty"><div class="big">🧾</div><h3>No transactions yet</h3><p>Income and expenses you add will appear here.</p></div>'}
+  <button class="btn dark" data-action="edit-account" data-id="${id}">Edit account</button>
+  ${acc.isDefault ? '' : `<button class="btn danger" data-action="delete-account" data-id="${id}">Delete account</button>`}
+  `;
+}
+
+function renderPersonDetail(id) {
+  const person = state.persons.find((p) => p.id === id);
+  if (!person) { view.detail = null; return renderDebts(); }
+  const out = personOutstanding(state, id);
+  const entries = state.debtEntries.filter((e) => e.personId === id)
+    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.created || 0) - (a.created || 0)));
+  const owed = person.direction === 'owed_to_me';
+  return `
+  ${backHeader(person.name, owed ? 'Owes you' : 'You owe them')}
+  <div class="card">
+    <div class="stat-label">Outstanding</div>
+    <div class="detail-amount ${owed ? 'green' : 'red'}">${money(out)}</div>
+    <div class="sub">Opening balance ${money(person.opening)}</div>
+  </div>
+  <div class="btn-row">
+    <button class="btn" data-action="debt-entry" data-id="${id}" data-kind="payment">${owed ? 'Received payment' : 'Pay'}</button>
+    <button class="btn dark" data-action="debt-entry" data-id="${id}" data-kind="added">${owed ? 'Give more' : 'Borrow more'}</button>
+  </div>
+  <div class="section-head"><h2>History</h2></div>
+  ${entries.length ? entries.map((e) => {
+    const label = owed
+      ? (e.kind === 'added' ? 'You gave' : 'You received')
+      : (e.kind === 'added' ? 'You borrowed' : 'You paid');
+    return `<button class="row-card" data-action="edit-debt-entry" data-id="${e.id}">
+      <span class="avatar ${e.kind === 'payment' ? 'green-bg' : 'blue-bg'}">${e.kind === 'payment' ? '✓' : '+'}</span>
+      <span class="row-main"><span class="row-title">${label}</span>
+      <span class="row-sub">${fmtDate(e.date)}${e.accountId ? ' · ' + esc(accountName(e.accountId)) : ''}${e.note ? ' · ' + esc(e.note) : ''}</span></span>
+      <span class="row-amount">${money(e.amount)}</span></button>`;
+  }).join('')
+  : '<div class="card empty"><div class="big">🤝</div><h3>No entries yet</h3><p>Payments and new amounts will appear here.</p></div>'}
+  <button class="btn dark" data-action="edit-person" data-id="${id}">Edit person</button>
+  <button class="btn danger" data-action="delete-person" data-id="${id}">Delete person</button>
+  `;
+}
+
+function renderLoanDetail(id) {
+  const loan = state.loans.find((l) => l.id === id);
+  if (!loan) { view.detail = null; return renderLoans(); }
+  const rem = loanRemaining(state, id ? loan : loan);
+  const due = loanNextDue(state, loan);
+  const payments = state.loanPayments.filter((p) => p.loanId === id)
+    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.created || 0) - (a.created || 0)));
+  let rows = '';
+  if (loan.type === 'gold') {
+    rows = `
+      <div class="kv"><span class="k">Principal outstanding</span><span class="v gold">${money(rem.amount)}</span></div>
+      <div class="kv"><span class="k">Interest rate</span><span class="v">${loan.interestRate || 0}% / year</span></div>
+      <div class="kv"><span class="k">Monthly interest</span><span class="v">${money(goldMonthlyInterest(state, loan))}</span></div>
+      ${loan.termMonths ? `<div class="kv"><span class="k">Term</span><span class="v">${loan.termMonths} months</span></div>` : ''}`;
+  } else {
+    const total = Number(loan.totalInstalments) || 0;
+    const paid = loanPaidCount(state, loan);
+    rows = `
+      ${loan.vehicle ? `<div class="kv"><span class="k">Vehicle</span><span class="v">${esc(loan.vehicle)}</span></div>` : ''}
+      ${loan.lender ? `<div class="kv"><span class="k">Lender</span><span class="v">${esc(loan.lender)}</span></div>` : ''}
+      ${loan.principal ? `<div class="kv"><span class="k">Principal</span><span class="v">${money(loan.principal)}</span></div>` : ''}
+      <div class="kv"><span class="k">Monthly EMI</span><span class="v">${money(loan.emiAmount)}</span></div>
+      <div class="kv"><span class="k">Instalments paid</span><span class="v">${paid}${total ? ' / ' + total : ''}</span></div>
+      ${rem.instalments !== null ? `<div class="kv"><span class="k">Remaining</span><span class="v">${rem.instalments} · ${money(rem.amount)}</span></div>` : ''}
+      ${total ? `<div class="progress"><div style="width:${Math.min(100, paid / total * 100)}%"></div></div>` : ''}`;
+  }
+  return `
+  ${backHeader(loan.name, loanTypeLabel(loan))}
+  <div class="card">
+    ${rows}
+    <div class="kv"><span class="k">Next due</span><span class="v">${due ? fmtDate(todayISO(due)) : 'Completed'}</span></div>
+    <div class="kv"><span class="k">Auto-deduct</span><span class="v">${loan.linkedAccountId ? esc(accountName(loan.linkedAccountId)) : 'Off'}</span></div>
+  </div>
+  ${loan.type === 'gold' ? `
+  <div class="btn-row">
+    <button class="btn" data-action="loan-payment" data-id="${id}" data-kind="interest">Pay interest</button>
+    <button class="btn dark" data-action="loan-payment" data-id="${id}" data-kind="principal">Pay principal</button>
+  </div>` : `
+  <button class="btn" data-action="loan-payment" data-id="${id}" data-kind="emi">Record EMI payment</button>`}
+  <div class="section-head"><h2>Payment history</h2></div>
+  ${payments.length ? payments.map((p) => `
+    <button class="row-card" data-action="edit-loan-payment" data-id="${p.id}">
+      <span class="avatar green-bg">✓</span>
+      <span class="row-main"><span class="row-title">${p.kind === 'interest' ? 'Interest paid' : p.kind === 'principal' ? 'Principal paid' : 'EMI paid'}</span>
+      <span class="row-sub">${fmtDate(p.date)}${p.auto ? ' · Auto-deduct' : ''}${p.accountId ? ' · ' + esc(accountName(p.accountId)) : ''}${p.note && !p.auto ? ' · ' + esc(p.note) : ''}</span></span>
+      <span class="row-amount">${money(p.amount)}</span></button>`).join('')
+  : '<div class="card empty"><div class="big">🧾</div><h3>No payments yet</h3><p>Payments you record will appear here.</p></div>'}
+  <button class="btn dark" data-action="edit-loan" data-id="${id}">Edit loan</button>
+  <button class="btn danger" data-action="delete-loan" data-id="${id}">Delete loan</button>
+  `;
+}
+
+function renderSettings() {
+  const s = state.settings;
+  return `
+  ${backHeader('Settings', 'Backup, reminders & privacy')}
+  <div class="card">
+    <h2>Backup on this phone</h2>
+    <p class="sub">Your data is stored only on this phone. Export a backup file regularly and keep it safe — import it to restore on a new phone.</p>
+    <button class="btn" data-action="export-backup">Export backup</button>
+    <button class="btn dark" data-action="import-backup">Import / restore backup</button>
+    <input type="file" id="import-file" accept="application/json,.json" hidden>
+  </div>
+  <div class="card">
+    <div class="set-row">
+      <span class="row-main"><span class="row-title">EMI &amp; loan reminders</span>
+      <span class="row-sub">Show upcoming dues on Home</span></span>
+      <button class="switch ${s.reminders ? 'on' : ''}" data-action="toggle-reminders" aria-label="Toggle reminders"></button>
+    </div>
+    <div class="set-row">
+      <span class="row-main"><span class="row-title">Hide balances</span>
+      <span class="row-sub">Mask amounts on screen</span></span>
+      <button class="switch ${s.hideBalances ? 'on' : ''}" data-action="toggle-hide" aria-label="Toggle hide balances"></button>
+    </div>
+    <button class="set-row" data-action="pin-settings">
+      <span class="row-main"><span class="row-title">App lock (PIN)</span>
+      <span class="row-sub">${s.pinHash ? 'On — tap to change or remove' : 'Off — tap to set a 4-digit PIN'}</span></span>
+      <span class="chev">›</span>
+    </button>
+  </div>
+  <div class="card danger-zone">
+    <h2 class="red">Danger zone</h2>
+    <p class="sub">Permanently erase everything on this phone.</p>
+    <button class="btn danger" data-action="delete-all">Delete all data</button>
+  </div>
+  <p class="sub" style="text-align:center;margin-top:22px">Cash Dairy · Your data stays on this phone</p>
+  `;
+}
+
+/* ---------- Bottom sheets / forms ---------- */
+let form = null; // {type, data:{}, chips:{}}
+function openSheet(html) {
+  document.getElementById('sheet-root').innerHTML =
+    `<div class="sheet-backdrop" data-action="sheet-backdrop"><div class="sheet" role="dialog">${html}</div></div>`;
+}
+function closeSheet() {
+  document.getElementById('sheet-root').innerHTML = '';
+  form = null;
+}
+function sheetHead(title) {
+  return `<div class="handle"></div><div class="sheet-head"><h2>${esc(title)}</h2>
+    <button class="close-x" data-action="close-sheet" aria-label="Close">✕</button></div>`;
+}
+function amountField(value) {
+  return `<div class="field"><label>Amount</label>
+    <div class="amount-wrap"><span class="rs">₹</span>
+    <input id="f-amount" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${value || ''}"></div></div>`;
+}
+function textField(id, label, value, placeholder, type) {
+  return `<div class="field"><label>${label}</label>
+    <input id="${id}" type="${type || 'text'}" value="${esc(value || '')}" placeholder="${esc(placeholder || '')}"></div>`;
+}
+function chipField(label, name, options, selected, red) {
+  return `<div class="field"><label>${label}</label><div class="chips">
+    ${options.map((o) => `<button class="chip ${red ? 'red-c' : ''} ${String(o.value) === String(selected) ? 'active' : ''}"
+      data-action="chip" data-name="${name}" data-id="${esc(o.value)}">${esc(o.label)}</button>`).join('')}
+  </div></div>`;
+}
+function accountOptions(includeNone) {
+  const opts = state.accounts.map((a) => ({ value: a.id, label: a.name }));
+  return includeNone ? [{ value: '', label: 'None' }].concat(opts) : opts;
+}
+function val(id) {
+  const el = document.getElementById(id);
+  return el ? el.value.trim() : '';
+}
+function numVal(id) { return round2(parseFloat(val(id)) || 0); }
+
+function openQuickAdd() {
+  form = { type: 'quick', chips: {} };
+  const opt = (action, icon, title, sub, cls) => `
+    <button class="quick-opt" data-action="${action}">
+      <span class="avatar ${cls || ''}">${icon}</span>
+      <span class="row-main"><span class="row-title">${title}</span><span class="row-sub">${sub}</span></span>
+    </button>`;
+  openSheet(`${sheetHead('What do you want to add?')}
+    ${opt('add-income', '↓', 'Income', 'Salary, business, other income', 'green-bg')}
+    ${opt('add-expense', '↑', 'Expense', 'Food, travel, bills, shopping', 'red-bg')}
+    ${opt('add-debt-entry', '🤝', 'Debt entry', 'Money given, received, borrowed or repaid', 'blue-bg')}
+    ${opt('add-person', '👤', 'New person', 'Track money to receive or pay')}
+    ${opt('add-loan-choose', '🏦', 'New loan', 'EMI, gold loan or vehicle loan', 'gold-bg')}`);
+}
+
+function openTransactionForm(type, existing, presetAccountId) {
+  const t = existing || {};
+  form = {
+    type: 'transaction',
+    data: { id: t.id || null, txnType: type },
+    chips: {
+      accountId: t.accountId || presetAccountId || (state.accounts[0] && state.accounts[0].id),
+      category: t.category || (type === 'income' ? 'Salary' : 'Food')
+    }
+  };
+  const cats = (type === 'income' ? INCOME_CATEGORIES : EXPENSE_CATEGORIES)
+    .map((c) => ({ value: c, label: (CATEGORY_ICONS[c] || '') + ' ' + c }));
+  openSheet(`${sheetHead((existing ? 'Edit ' : 'Add ') + (type === 'income' ? 'income' : 'expense'))}
+    ${amountField(t.amount)}
+    ${chipField('Account', 'accountId', accountOptions(false), form.chips.accountId)}
+    ${chipField('Category', 'category', cats, form.chips.category, type === 'expense')}
+    ${textField('f-date', 'Date', t.date || todayISO(), '', 'date')}
+    ${textField('f-note', 'Note (optional)', t.note, 'e.g. Monthly salary')}
+    <button class="btn" data-action="save-transaction">Save ${type}</button>
+    ${existing ? '<button class="btn danger" data-action="delete-transaction">Delete</button>' : ''}`);
+}
+
+function openTransferForm(existing) {
+  const t = existing || {};
+  const first = state.accounts[0] && state.accounts[0].id;
+  const second = state.accounts[1] ? state.accounts[1].id : first;
+  form = { type: 'transfer', data: { id: t.id || null },
+    chips: { fromId: t.accountId || first, toId: t.toAccountId || second } };
+  openSheet(`${sheetHead(existing ? 'Edit transfer' : 'Transfer between accounts')}
+    ${amountField(t.amount)}
+    ${chipField('From', 'fromId', accountOptions(false), form.chips.fromId)}
+    ${chipField('To', 'toId', accountOptions(false), form.chips.toId)}
+    ${textField('f-date', 'Date', t.date || todayISO(), '', 'date')}
+    ${textField('f-note', 'Note (optional)', t.note, '')}
+    <p class="hint">Transfers are not counted as income or expense.</p>
+    <button class="btn" data-action="save-transfer">Save transfer</button>
+    ${existing ? '<button class="btn danger" data-action="delete-transaction">Delete</button>' : ''}`);
+}
+
+function openAccountForm(existing) {
+  const a = existing || {};
+  form = { type: 'account', data: { id: a.id || null }, chips: { accType: a.type || 'bank' } };
+  openSheet(`${sheetHead(existing ? 'Edit account' : 'Add account')}
+    ${textField('f-name', 'Account name', a.name, 'e.g. HDFC Savings')}
+    ${chipField('Type', 'accType', [{ value: 'bank', label: '🏦 Bank' }, { value: 'cash', label: '💵 Cash' }], form.chips.accType)}
+    <div class="field"><label>Opening balance (₹)</label>
+      <input id="f-opening" type="number" inputmode="decimal" step="any" placeholder="0" value="${a.opening || ''}"></div>
+    <button class="btn" data-action="save-account">${existing ? 'Save account' : 'Add account'}</button>`);
+}
+
+function openPersonForm(existing) {
+  const p = existing || {};
+  form = { type: 'person', data: { id: p.id || null }, chips: { direction: p.direction || debtTab } };
+  openSheet(`${sheetHead(existing ? 'Edit person' : 'Add person')}
+    ${textField('f-name', 'Name', p.name, 'e.g. Rahul')}
+    ${chipField('Direction', 'direction', [
+      { value: 'owed_to_me', label: 'They owe me' }, { value: 'i_owe', label: 'I owe them' }
+    ], form.chips.direction)}
+    <div class="field"><label>Opening balance (₹)</label>
+      <input id="f-opening" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${p.opening || ''}"></div>
+    <button class="btn" data-action="save-person">${existing ? 'Save person' : 'Add person'}</button>`);
+}
+
+function openDebtEntryForm(personId, kind, existing) {
+  const e = existing || {};
+  const pid = personId || e.personId || (state.persons[0] && state.persons[0].id);
+  form = { type: 'debt-entry', data: { id: e.id || null },
+    chips: { personId: pid, kind: kind || e.kind || 'added', accountId: e.accountId || '' } };
+  if (!state.persons.length) {
+    openSheet(`${sheetHead('Debt entry')}
+      <div class="empty"><div class="big">🤝</div><h3>No people yet</h3><p>Add a person first.</p></div>
+      <button class="btn" data-action="add-person">Add person</button>`);
+    return;
+  }
+  const person = state.persons.find((p) => p.id === form.chips.personId);
+  const owed = person && person.direction === 'owed_to_me';
+  openSheet(`${sheetHead(existing ? 'Edit debt entry' : 'Debt entry')}
+    ${chipField('Person', 'personId', state.persons.map((p) => ({ value: p.id, label: p.name })), form.chips.personId)}
+    ${chipField('Type', 'kind', [
+      { value: 'added', label: owed ? 'I gave' : 'I borrowed' },
+      { value: 'payment', label: owed ? 'I received' : 'I paid' }
+    ], form.chips.kind)}
+    ${amountField(e.amount)}
+    ${chipField('Link to account (optional)', 'accountId', accountOptions(true), form.chips.accountId)}
+    <p class="hint">Linking adjusts that account's balance automatically.</p>
+    ${textField('f-date', 'Date', e.date || todayISO(), '', 'date')}
+    ${textField('f-note', 'Note (optional)', e.note, '')}
+    <button class="btn" data-action="save-debt-entry">Save entry</button>
+    ${existing ? '<button class="btn danger" data-action="delete-debt-entry">Delete entry</button>' : ''}`);
+}
+
+function openLoanChoose() {
+  form = { type: 'loan-choose', chips: {} };
+  const opt = (type, icon, title, sub, cls) => `
+    <button class="quick-opt" data-action="add-loan" data-id="${type}">
+      <span class="avatar ${cls || ''}">${icon}</span>
+      <span class="row-main"><span class="row-title">${title}</span><span class="row-sub">${sub}</span></span>
+    </button>`;
+  openSheet(`${sheetHead('Add a loan')}
+    ${opt('emi', '🏦', 'Monthly EMI', 'Bank, personal and other loans', 'blue-bg')}
+    ${opt('gold', '🪙', 'Gold loan', 'Interest-only, bullet repayment', 'gold-bg')}
+    ${opt('vehicle', '🚗', 'Vehicle loan', 'Car, bike and other vehicle EMIs', 'blue-bg')}`);
+}
+
+function openLoanForm(type, existing) {
+  const l = existing || {};
+  const loanType = type || l.type || 'emi';
+  form = { type: 'loan', data: { id: l.id || null, loanType },
+    chips: { linkedAccountId: l.linkedAccountId || '' } };
+  const title = (existing ? 'Edit ' : 'Add ') +
+    (loanType === 'gold' ? 'gold loan' : loanType === 'vehicle' ? 'vehicle loan' : 'EMI loan');
+  let fields = textField('f-name', 'Loan name', l.name,
+    loanType === 'gold' ? 'e.g. Gold loan – Muthoot' : loanType === 'vehicle' ? 'e.g. Car loan – HDFC' : 'e.g. Home loan – SBI');
+  if (loanType === 'vehicle') {
+    fields += textField('f-vehicle', 'Vehicle (optional)', l.vehicle, 'e.g. Creta KL-10 AB 1234');
+    fields += textField('f-lender', 'Lender (optional)', l.lender, 'e.g. HDFC Bank');
+  }
+  if (loanType === 'emi') fields += textField('f-lender', 'Lender (optional)', l.lender, 'e.g. SBI');
+  if (loanType === 'gold') {
+    fields += `<div class="field"><label>Principal (₹)</label>
+      <input id="f-principal" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${l.principal || ''}"></div>
+      <div class="field"><label>Interest rate (% per year)</label>
+      <input id="f-rate" type="number" inputmode="decimal" min="0" step="any" placeholder="e.g. 12" value="${l.interestRate || ''}"></div>
+      <div class="calc-box"><div class="stat-label">Monthly interest</div>
+      <div class="stat-value" id="gold-calc">${inr((Number(l.principal) || 0) * (Number(l.interestRate) || 0) / 1200)}</div></div>
+      ${textField('f-start', 'Start date', l.startDate || todayISO(), '', 'date')}
+      <div class="field"><label>Term (months, optional)</label>
+      <input id="f-term" type="number" inputmode="numeric" min="0" placeholder="e.g. 12" value="${l.termMonths || ''}"></div>`;
+  } else {
+    fields += `<div class="field"><label>Principal (₹, optional)</label>
+      <input id="f-principal" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${l.principal || ''}"></div>
+      <div class="field"><label>Monthly EMI (₹)</label>
+      <input id="f-emi" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${l.emiAmount || ''}"></div>
+      <div class="field"><label>Due day of month (1–31)</label>
+      <input id="f-due-day" type="number" inputmode="numeric" min="1" max="31" placeholder="e.g. 5" value="${l.dueDay || ''}"></div>
+      ${textField('f-start', 'Start date', l.startDate || todayISO(), '', 'date')}
+      <div class="field"><label>Total instalments</label>
+      <input id="f-total-inst" type="number" inputmode="numeric" min="0" placeholder="e.g. 60" value="${l.totalInstalments || ''}"></div>
+      <div class="field"><label>Instalments already paid</label>
+      <input id="f-paid-inst" type="number" inputmode="numeric" min="0" placeholder="0" value="${l.paidInstalments || ''}"></div>`;
+  }
+  fields += chipField('Link to account (auto-deduct)', 'linkedAccountId', accountOptions(true), form.chips.linkedAccountId);
+  fields += `<p class="hint">If linked, the ${loanType === 'gold' ? 'monthly interest' : 'EMI'} is deducted from that account on the due day when you open the app, and marked paid automatically.</p>`;
+  openSheet(`${sheetHead(title)}${fields}
+    <button class="btn" data-action="save-loan">${existing ? 'Save loan' : 'Add loan'}</button>`);
+  if (loanType === 'gold') {
+    const recalc = () => {
+      const el = document.getElementById('gold-calc');
+      if (el) el.textContent = inr(numVal('f-principal') * numVal('f-rate') / 1200);
+    };
+    ['f-principal', 'f-rate'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener('input', recalc);
+    });
+  }
+}
+
+function openLoanPaymentForm(loanId, kind, existing) {
+  const p = existing || {};
+  const loan = state.loans.find((l) => l.id === (loanId || p.loanId));
+  if (!loan) return;
+  const payKind = kind || p.kind || (loan.type === 'gold' ? 'interest' : 'emi');
+  const defaultAmount = p.amount ||
+    (payKind === 'interest' ? goldMonthlyInterest(state, loan)
+      : payKind === 'emi' ? loan.emiAmount : '');
+  form = { type: 'loan-payment', data: { id: p.id || null, loanId: loan.id, kind: payKind },
+    chips: { accountId: p.accountId || loan.linkedAccountId || '' } };
+  const title = payKind === 'interest' ? 'Pay interest' : payKind === 'principal' ? 'Pay principal' : 'Record EMI payment';
+  openSheet(`${sheetHead(title)}
+    <p class="sub">${esc(loan.name)}</p>
+    ${amountField(defaultAmount)}
+    ${chipField('Pay from account (optional)', 'accountId', accountOptions(true), form.chips.accountId)}
+    ${textField('f-date', 'Date', p.date || todayISO(), '', 'date')}
+    ${textField('f-note', 'Note (optional)', p.auto ? '' : p.note, '')}
+    <button class="btn" data-action="save-loan-payment">Save payment</button>
+    ${existing ? '<button class="btn danger" data-action="delete-loan-payment">Delete payment</button>' : ''}`);
+}
+
+function openConfirm(title, message, confirmAction, confirmLabel) {
+  form = { type: 'confirm', data: { confirmAction }, chips: {} };
+  openSheet(`${sheetHead(title)}<p class="sub" style="font-size:14.5px">${esc(message)}</p>
+    <button class="btn danger" data-action="confirm-yes">${esc(confirmLabel || 'Yes, delete')}</button>
+    <button class="btn dark" data-action="close-sheet">Cancel</button>`);
+}
+
+/* ---------- Save / delete handlers ---------- */
+function refresh() { saveState(); render(); }
+function afterSave(msg) { closeSheet(); refresh(); if (msg) toast(msg); }
+
+function saveTransaction() {
+  const amount = numVal('f-amount');
+  if (amount <= 0) return toast('Enter an amount');
+  const data = {
+    type: form.data.txnType, amount,
+    accountId: form.chips.accountId, category: form.chips.category,
+    date: val('f-date') || todayISO(), note: val('f-note')
+  };
+  if (form.data.id) {
+    Object.assign(state.transactions.find((t) => t.id === form.data.id), data);
+  } else {
+    state.transactions.push(Object.assign({ id: uid(), created: Date.now() }, data));
+  }
+  afterSave('Saved');
+}
+function saveTransfer() {
+  const amount = numVal('f-amount');
+  if (amount <= 0) return toast('Enter an amount');
+  if (form.chips.fromId === form.chips.toId) return toast('Choose two different accounts');
+  const data = {
+    type: 'transfer', amount, accountId: form.chips.fromId, toAccountId: form.chips.toId,
+    category: 'Transfer', date: val('f-date') || todayISO(), note: val('f-note')
+  };
+  if (form.data.id) Object.assign(state.transactions.find((t) => t.id === form.data.id), data);
+  else state.transactions.push(Object.assign({ id: uid(), created: Date.now() }, data));
+  afterSave('Transfer saved');
+}
+function saveAccount() {
+  const name = val('f-name');
+  if (!name) return toast('Enter account name');
+  const data = { name, type: form.chips.accType, opening: numVal('f-opening') };
+  if (form.data.id) Object.assign(state.accounts.find((a) => a.id === form.data.id), data);
+  else state.accounts.push(Object.assign({ id: uid(), created: Date.now() }, data));
+  afterSave('Account saved');
+}
+function savePerson() {
+  const name = val('f-name');
+  if (!name) return toast('Enter name');
+  const data = { name, direction: form.chips.direction, opening: Math.max(0, numVal('f-opening')) };
+  if (form.data.id) Object.assign(state.persons.find((p) => p.id === form.data.id), data);
+  else state.persons.push(Object.assign({ id: uid(), created: Date.now() }, data));
+  debtTab = data.direction;
+  afterSave('Person saved');
+}
+function saveDebtEntry() {
+  const amount = numVal('f-amount');
+  if (amount <= 0) return toast('Enter an amount');
+  const personId = form.chips.personId;
+  const kind = form.chips.kind;
+  if (kind === 'payment') {
+    let outstanding = personOutstanding(state, personId);
+    if (form.data.id) {
+      const old = state.debtEntries.find((e) => e.id === form.data.id);
+      if (old && old.kind === 'payment') outstanding += Number(old.amount) || 0;
+      if (old && old.kind === 'added') outstanding -= Number(old.amount) || 0;
+    }
+    if (amount > outstanding) return toast('Payment is more than outstanding ' + inr(outstanding));
+  }
+  const data = {
+    personId, kind, amount, accountId: form.chips.accountId || null,
+    date: val('f-date') || todayISO(), note: val('f-note')
+  };
+  if (form.data.id) Object.assign(state.debtEntries.find((e) => e.id === form.data.id), data);
+  else state.debtEntries.push(Object.assign({ id: uid(), created: Date.now() }, data));
+  afterSave('Entry saved');
+}
+function saveLoan() {
+  const name = val('f-name');
+  if (!name) return toast('Enter loan name');
+  const loanType = form.data.loanType;
+  const data = {
+    type: loanType, name,
+    lender: val('f-lender'), vehicle: val('f-vehicle'),
+    principal: numVal('f-principal'),
+    startDate: val('f-start') || todayISO(),
+    linkedAccountId: form.chips.linkedAccountId || null
+  };
+  if (loanType === 'gold') {
+    if (data.principal <= 0) return toast('Enter principal amount');
+    data.interestRate = numVal('f-rate');
+    data.termMonths = parseInt(val('f-term'), 10) || null;
+    data.emiAmount = 0; data.dueDay = null; data.totalInstalments = null; data.paidInstalments = 0;
+  } else {
+    data.emiAmount = numVal('f-emi');
+    if (data.emiAmount <= 0) return toast('Enter EMI amount');
+    data.dueDay = Math.min(31, Math.max(1, parseInt(val('f-due-day'), 10) || parseISO(data.startDate).getDate()));
+    data.totalInstalments = parseInt(val('f-total-inst'), 10) || null;
+    data.paidInstalments = Math.max(0, parseInt(val('f-paid-inst'), 10) || 0);
+    data.interestRate = null; data.termMonths = null;
+  }
+  let loan;
+  if (form.data.id) {
+    loan = state.loans.find((l) => l.id === form.data.id);
+    Object.assign(loan, data);
+  } else {
+    loan = Object.assign({ id: uid(), created: Date.now() }, data);
+    state.loans.push(loan);
+  }
+  runAutoDeduct(state);
+  closeSheet();
+  view = { tab: 'loans', detail: { kind: 'loan', id: loan.id } };
+  refresh();
+  toast('Loan saved');
+}
+function saveLoanPayment() {
+  const amount = numVal('f-amount');
+  if (amount <= 0) return toast('Enter an amount');
+  const loan = state.loans.find((l) => l.id === form.data.loanId);
+  if (form.data.kind === 'principal' && loan) {
+    let outstanding = goldPrincipalOutstanding(state, loan);
+    if (form.data.id) {
+      const old = state.loanPayments.find((p) => p.id === form.data.id);
+      if (old && old.kind === 'principal') outstanding += Number(old.amount) || 0;
+    }
+    if (amount > outstanding) return toast('More than principal outstanding ' + inr(outstanding));
+  }
+  const data = {
+    loanId: form.data.loanId, kind: form.data.kind, amount,
+    accountId: form.chips.accountId || null,
+    date: val('f-date') || todayISO(), note: val('f-note')
+  };
+  if (form.data.id) {
+    const existing = state.loanPayments.find((p) => p.id === form.data.id);
+    Object.assign(existing, data, { auto: false, periodKey: existing.periodKey || null });
+  } else {
+    state.loanPayments.push(Object.assign({ id: uid(), created: Date.now(), auto: false }, data));
+  }
+  afterSave('Payment saved');
+}
+
+/* ---------- Backup / PIN / settings ---------- */
+function exportBackup() {
+  const payload = { app: 'Cash Dairy', version: 1, exportedAt: new Date().toISOString(), data: state };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'cash-dairy-backup-' + todayISO() + '.json';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  toast('Backup downloaded to this phone');
+}
+function importBackupFile(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const parsed = JSON.parse(String(reader.result));
+      const data = parsed && parsed.data ? parsed.data : parsed;
+      if (!data || !Array.isArray(data.accounts) || !Array.isArray(data.transactions)) {
+        return toast('This is not a Cash Dairy backup');
+      }
+      form = { type: 'import', data: { backup: data }, chips: {} };
+      openSheet(`${sheetHead('Restore backup?')}
+        <p class="sub" style="font-size:14.5px">Restoring replaces all data currently on this phone. This cannot be undone.</p>
+        <button class="btn danger" data-action="confirm-import">Yes, replace all data</button>
+        <button class="btn dark" data-action="close-sheet">Cancel</button>`);
+    } catch (e) { toast('Could not read that file'); }
+  };
+  reader.readAsText(file);
+}
+async function hashPin(pin) {
+  try {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('cash-dairy:' + pin));
+    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  } catch (e) {
+    let h = 0;
+    const s = 'cash-dairy:' + pin;
+    for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+    return 'fallback-' + h;
+  }
+}
+let pinEntry = '';
+let pinMode = null; // 'unlock' | 'set' | 'set-confirm' | 'change-current'
+let pinFirst = '';
+function renderLock(title, sub) {
+  document.getElementById('app').innerHTML = `
+  <div class="lock-wrap">
+    <div class="lock-logo">CD</div>
+    <h1>Cash Dairy</h1>
+    <div class="sub">${esc(sub || title || 'Enter your PIN')}</div>
+    <div class="pin-dots">${[0, 1, 2, 3].map((i) =>
+      `<span class="${pinEntry.length > i ? 'filled' : ''}"></span>`).join('')}</div>
+    <div class="pin-pad">
+      ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) =>
+        `<button class="pin-key" data-action="pin-key" data-id="${n}">${n}</button>`).join('')}
+      <button class="pin-key ghost" data-action="pin-cancel">${pinMode === 'unlock' ? '' : 'Cancel'}</button>
+      <button class="pin-key" data-action="pin-key" data-id="0">0</button>
+      <button class="pin-key ghost" data-action="pin-back">⌫</button>
+    </div>
+    ${pinMode === 'unlock' ? '<p class="hint" style="margin-top:28px">Forgot PIN? The only reset is deleting all data from your phone browser settings for this site.</p>' : ''}
+  </div>`;
+}
+async function pinComplete() {
+  const pin = pinEntry;
+  pinEntry = '';
+  if (pinMode === 'unlock') {
+    if (await hashPin(pin) === state.settings.pinHash) {
+      locked = false; pinMode = null; render();
+    } else {
+      renderLock('', 'Wrong PIN, try again');
+    }
+  } else if (pinMode === 'set') {
+    pinFirst = pin; pinMode = 'set-confirm';
+    renderLock('', 'Enter the PIN again to confirm');
+  } else if (pinMode === 'set-confirm') {
+    if (pin === pinFirst) {
+      state.settings.pinHash = await hashPin(pin);
+      pinMode = null; saveState();
+      view = { tab: view.tab, detail: { kind: 'settings' } };
+      render(); toast('PIN set');
+    } else {
+      pinMode = 'set'; renderLock('', 'PINs did not match — set a new PIN');
+    }
+  } else if (pinMode === 'change-current') {
+    if (await hashPin(pin) === state.settings.pinHash) {
+      pinMode = 'set'; renderLock('', 'Enter a new 4-digit PIN');
+    } else {
+      renderLock('', 'Wrong current PIN, try again');
+    }
+  }
+}
+function openPinSettings() {
+  if (!state.settings.pinHash) {
+    pinMode = 'set'; pinEntry = '';
+    renderLock('', 'Set a 4-digit PIN');
+    return;
+  }
+  form = { type: 'pin-settings', chips: {} };
+  openSheet(`${sheetHead('App lock (PIN)')}
+    <button class="btn" data-action="pin-change">Change PIN</button>
+    <button class="btn danger" data-action="pin-remove">Remove PIN</button>
+    <button class="btn dark" data-action="close-sheet">Cancel</button>`);
+}
+
+/* ---------- Render / navigation ---------- */
+function render() {
+  if (locked) { pinMode = 'unlock'; renderLock(); return; }
+  let body = '';
+  const d = view.detail;
+  if (d && d.kind === 'account') body = renderAccountDetail(d.id);
+  else if (d && d.kind === 'person') body = renderPersonDetail(d.id);
+  else if (d && d.kind === 'loan') body = renderLoanDetail(d.id);
+  else if (d && d.kind === 'settings') body = renderSettings();
+  else if (view.tab === 'debts') body = renderDebts();
+  else if (view.tab === 'loans') body = renderLoans();
+  else if (view.tab === 'accounts') body = renderAccounts();
+  else body = renderHome();
+
+  const tabs = [
+    ['home', '🏠', 'Home'], ['debts', '🤝', 'Debts'],
+    ['loans', '🏦', 'Loans'], ['accounts', '💵', 'Accounts']
+  ];
+  document.getElementById('app').innerHTML = body + `
+    ${d ? '' : '<button class="fab" data-action="quick-add" aria-label="Add">+</button>'}
+    <nav class="tabbar">
+      ${tabs.map(([tab, icon, label]) => `
+        <button class="tab ${view.tab === tab && !d ? 'active' : ''}" data-action="tab" data-id="${tab}">
+          <span class="ticon">${icon}</span>${label}</button>`).join('')}
+    </nav>`;
+  window.scrollTo(0, 0);
+}
+
+if (typeof document !== 'undefined') document.addEventListener('click', async (event) => {
+  const el = event.target.closest('[data-action]');
+  if (!el) return;
+  const action = el.dataset.action;
+  const id = el.dataset.id;
+
+  if (action === 'sheet-backdrop') {
+    if (event.target === el) closeSheet();
+    return;
+  }
+  switch (action) {
+    case 'tab': view = { tab: id, detail: null }; render(); break;
+    case 'back':
+      view.detail = null; render(); break;
+    case 'quick-add': openQuickAdd(); break;
+    case 'close-sheet': closeSheet(); break;
+    case 'toggle-hide':
+      state.settings.hideBalances = !state.settings.hideBalances; refresh(); break;
+    case 'toggle-reminders':
+      state.settings.reminders = !state.settings.reminders; refresh(); break;
+    case 'open-settings': view.detail = { kind: 'settings' }; render(); break;
+    case 'open-account': view = { tab: 'accounts', detail: { kind: 'account', id } }; render(); break;
+    case 'open-person': view = { tab: 'debts', detail: { kind: 'person', id } }; render(); break;
+    case 'open-loan': view = { tab: 'loans', detail: { kind: 'loan', id } }; render(); break;
+    case 'debt-tab': debtTab = id; render(); break;
+    case 'add-income': openTransactionForm('income', null, id || null); break;
+    case 'add-expense': openTransactionForm('expense', null, id || null); break;
+    case 'edit-transaction': {
+      const t = state.transactions.find((x) => x.id === id);
+      if (!t) break;
+      if (t.type === 'transfer') openTransferForm(t);
+      else openTransactionForm(t.type, t);
+      break;
+    }
+    case 'transfer': openTransferForm(null); break;
+    case 'add-account': openAccountForm(null); break;
+    case 'edit-account': openAccountForm(state.accounts.find((a) => a.id === id)); break;
+    case 'add-person': openPersonForm(null); break;
+    case 'edit-person': openPersonForm(state.persons.find((p) => p.id === id)); break;
+    case 'add-debt-entry': openDebtEntryForm(null, 'added'); break;
+    case 'debt-entry': openDebtEntryForm(id, el.dataset.kind); break;
+    case 'edit-debt-entry': {
+      const e = state.debtEntries.find((x) => x.id === id);
+      if (e) openDebtEntryForm(e.personId, e.kind, e);
+      break;
+    }
+    case 'add-loan-choose': openLoanChoose(); break;
+    case 'add-loan': openLoanForm(id, null); break;
+    case 'edit-loan': {
+      const loan = state.loans.find((l) => l.id === id);
+      if (loan) openLoanForm(loan.type, loan);
+      break;
+    }
+    case 'loan-payment': openLoanPaymentForm(id, el.dataset.kind); break;
+    case 'edit-loan-payment': {
+      const p = state.loanPayments.find((x) => x.id === id);
+      if (p) openLoanPaymentForm(p.loanId, p.kind, p);
+      break;
+    }
+    case 'chip': {
+      form.chips[el.dataset.name] = id;
+      const parent = el.parentElement;
+      parent.querySelectorAll('.chip').forEach((c) => c.classList.remove('active'));
+      el.classList.add('active');
+      if (form.type === 'debt-entry' && el.dataset.name === 'personId') {
+        const keep = Object.assign({}, form.chips);
+        openDebtEntryForm(id, keep.kind);
+        form.chips.accountId = keep.accountId;
+      }
+      break;
+    }
+    case 'save-transaction': saveTransaction(); break;
+    case 'save-transfer': saveTransfer(); break;
+    case 'save-account': saveAccount(); break;
+    case 'save-person': savePerson(); break;
+    case 'save-debt-entry': saveDebtEntry(); break;
+    case 'save-loan': saveLoan(); break;
+    case 'save-loan-payment': saveLoanPayment(); break;
+    case 'delete-transaction':
+      openConfirm('Delete transaction?', 'This entry will be removed and balances updated.', 'do-delete-transaction'); break;
+    case 'delete-account':
+      form = { type: 'confirm', data: { confirmAction: 'do-delete-account', id }, chips: {} };
+      openSheet(`${sheetHead('Delete account?')}<p class="sub" style="font-size:14.5px">The account and its transactions will be removed. This cannot be undone.</p>
+        <button class="btn danger" data-action="confirm-yes">Yes, delete</button>
+        <button class="btn dark" data-action="close-sheet">Cancel</button>`);
+      break;
+    case 'delete-person':
+      form = { type: 'confirm', data: { confirmAction: 'do-delete-person', id }, chips: {} };
+      openSheet(`${sheetHead('Delete person?')}<p class="sub" style="font-size:14.5px">This person and their full ledger history will be removed.</p>
+        <button class="btn danger" data-action="confirm-yes">Yes, delete</button>
+        <button class="btn dark" data-action="close-sheet">Cancel</button>`);
+      break;
+    case 'delete-debt-entry':
+      openConfirm('Delete entry?', 'This ledger entry will be removed.', 'do-delete-debt-entry'); break;
+    case 'delete-loan':
+      form = { type: 'confirm', data: { confirmAction: 'do-delete-loan', id }, chips: {} };
+      openSheet(`${sheetHead('Delete loan?')}<p class="sub" style="font-size:14.5px">This loan and its payment history will be removed.</p>
+        <button class="btn danger" data-action="confirm-yes">Yes, delete</button>
+        <button class="btn dark" data-action="close-sheet">Cancel</button>`);
+      break;
+    case 'delete-loan-payment':
+      openConfirm('Delete payment?', 'This payment will be removed and balances updated.', 'do-delete-loan-payment'); break;
+    case 'delete-all':
+      openConfirm('Delete all data?', 'Everything on this phone will be permanently erased.', 'delete-all-step2', 'Continue'); break;
+    case 'confirm-yes': {
+      const ca = form.data.confirmAction;
+      const targetId = form.data.id;
+      if (ca === 'do-delete-transaction') {
+        state.transactions = state.transactions.filter((t) => t.id !== form.data.txnId);
+        // id captured below via sheet form data fallback
+      }
+      handleConfirm(ca, targetId);
+      break;
+    }
+    case 'export-backup': exportBackup(); break;
+    case 'import-backup': {
+      const input = document.getElementById('import-file');
+      if (input) input.click();
+      break;
+    }
+    case 'confirm-import': {
+      const data = form.data.backup;
+      state = Object.assign(defaultState(), data);
+      state.settings = Object.assign(defaultState().settings, data.settings || {});
+      if (!state.accounts.length) state.accounts = defaultState().accounts;
+      view = { tab: 'home', detail: null };
+      closeSheet(); refresh(); toast('Backup restored');
+      break;
+    }
+    case 'pin-settings': openPinSettings(); break;
+    case 'pin-change':
+      closeSheet(); pinMode = 'change-current'; pinEntry = '';
+      renderLock('', 'Enter your current PIN'); break;
+    case 'pin-remove':
+      openConfirm('Remove PIN?', 'The app will open without a PIN.', 'do-pin-remove', 'Remove PIN'); break;
+    case 'pin-key':
+      if (pinEntry.length < 4) {
+        pinEntry += id;
+        renderLock('', pinMode === 'unlock' ? 'Enter your PIN'
+          : pinMode === 'set-confirm' ? 'Enter the PIN again to confirm'
+          : pinMode === 'change-current' ? 'Enter your current PIN' : 'Set a 4-digit PIN');
+        if (pinEntry.length === 4) pinComplete();
+      }
+      break;
+    case 'pin-back':
+      pinEntry = pinEntry.slice(0, -1);
+      renderLock('', 'Enter your PIN'); break;
+    case 'pin-cancel':
+      pinMode = null; pinEntry = '';
+      view.detail = { kind: 'settings' }; render(); break;
+  }
+});
+
+function handleConfirm(ca, targetId) {
+  if (ca === 'do-delete-transaction') {
+    // The transaction id was stored when the edit sheet opened.
+    const txnId = handleConfirm._txnId;
+    state.transactions = state.transactions.filter((t) => t.id !== txnId);
+    view.detail = null;
+    afterSave('Deleted');
+  } else if (ca === 'do-delete-account') {
+    state.accounts = state.accounts.filter((a) => a.id !== targetId);
+    state.transactions = state.transactions.filter((t) => t.accountId !== targetId && t.toAccountId !== targetId);
+    state.debtEntries.forEach((e) => { if (e.accountId === targetId) e.accountId = null; });
+    state.loanPayments.forEach((p) => { if (p.accountId === targetId) p.accountId = null; });
+    state.loans.forEach((l) => { if (l.linkedAccountId === targetId) l.linkedAccountId = null; });
+    view = { tab: 'accounts', detail: null };
+    afterSave('Account deleted');
+  } else if (ca === 'do-delete-person') {
+    state.persons = state.persons.filter((p) => p.id !== targetId);
+    state.debtEntries = state.debtEntries.filter((e) => e.personId !== targetId);
+    view = { tab: 'debts', detail: null };
+    afterSave('Person deleted');
+  } else if (ca === 'do-delete-debt-entry') {
+    state.debtEntries = state.debtEntries.filter((e) => e.id !== handleConfirm._entryId);
+    afterSave('Entry deleted');
+  } else if (ca === 'do-delete-loan') {
+    state.loans = state.loans.filter((l) => l.id !== targetId);
+    state.loanPayments = state.loanPayments.filter((p) => p.loanId !== targetId);
+    view = { tab: 'loans', detail: null };
+    afterSave('Loan deleted');
+  } else if (ca === 'do-delete-loan-payment') {
+    state.loanPayments = state.loanPayments.filter((p) => p.id !== handleConfirm._paymentId);
+    afterSave('Payment deleted');
+  } else if (ca === 'delete-all-step2') {
+    openConfirm('Are you sure?', 'This permanently erases all Cash Dairy data on this phone. Export a backup first if you may need it.', 'do-delete-all', 'Yes, erase everything');
+  } else if (ca === 'do-delete-all') {
+    state = defaultState();
+    view = { tab: 'home', detail: null };
+    afterSave('All data deleted');
+  } else if (ca === 'do-pin-remove') {
+    state.settings.pinHash = null;
+    view.detail = { kind: 'settings' };
+    afterSave('PIN removed');
+  }
+}
+
+/* Capture ids for delete confirmations opened from edit sheets. */
+const _openConfirm = openConfirm;
+openConfirm = function (title, message, confirmAction, confirmLabel) {
+  if (form && form.data) {
+    if (confirmAction === 'do-delete-transaction') handleConfirm._txnId = form.data.id;
+    if (confirmAction === 'do-delete-debt-entry') handleConfirm._entryId = form.data.id;
+    if (confirmAction === 'do-delete-loan-payment') handleConfirm._paymentId = form.data.id;
+  }
+  _openConfirm(title, message, confirmAction, confirmLabel);
+};
+
+if (typeof document !== 'undefined') document.addEventListener('change', (event) => {
+  if (event.target && event.target.id === 'import-file' && event.target.files[0]) {
+    importBackupFile(event.target.files[0]);
+    event.target.value = '';
+  }
+});
+
+/* Accounts tab needs an add button; inject via FAB quick-add already, plus long list footer. */
+function init() {
+  loadState();
+  const created = runAutoDeduct(state);
+  if (created > 0) saveState();
+  locked = !!state.settings.pinHash && sessionStorage.getItem('cashDairy.unlocked') !== '1';
+  render();
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+}
+const _pinComplete = pinComplete;
+pinComplete = async function () {
+  const wasUnlock = pinMode === 'unlock';
+  await _pinComplete();
+  if (wasUnlock && !locked) {
+    try { sessionStorage.setItem('cashDairy.unlocked', '1'); } catch (e) {}
+  }
+};
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+}
