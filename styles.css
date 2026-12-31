@@ -140,22 +140,26 @@ h2{font-size:17px;margin:0;font-weight:750}
 .debt-summary{text-align:left;padding:20px 18px}
 .debt-summary .stat-label{margin-bottom:6px}
 .debt-summary-amount{font-size:34px;font-weight:850;letter-spacing:-.7px;word-break:break-word}
-.debt-card{padding:18px}
-.debt-card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
-.debt-name{font-size:17px;font-weight:800;text-align:left;padding:0;min-width:0;overflow-wrap:anywhere}
+.debt-card{padding:12px 14px;margin-bottom:10px;border-radius:16px}
+.debt-card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px}
+.debt-name{font-size:15px;font-weight:800;text-align:left;padding:0;min-width:0;overflow-wrap:anywhere}
 .trash-btn{width:36px;height:36px;border-radius:50%;background:rgba(220,38,38,.08);
   display:flex;align-items:center;justify-content:center;font-size:15px;flex:0 0 auto}
+.debt-card .trash-btn{width:28px;height:28px;font-size:12px}
 .trash-btn:active{background:rgba(220,38,38,.16)}
-.debt-meta{color:var(--muted);font-size:13.5px;margin-top:4px}
-.debt-cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:16px}
-.debt-col{display:flex;flex-direction:column;gap:4px;min-width:0}
-.debt-col-label{color:var(--muted);font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.5px}
-.debt-col-value{font-size:16.5px;font-weight:800;letter-spacing:-.3px;word-break:break-word}
+.debt-meta{color:var(--muted);font-size:12px;margin-top:2px}
+.debt-cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:10px}
+.debt-col{display:flex;flex-direction:column;gap:2px;min-width:0}
+.debt-col-label{color:var(--muted);font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.5px}
+.debt-col-value{font-size:14.5px;font-weight:800;letter-spacing:-.3px;word-break:break-word}
+.debt-card .progress{height:5px;margin-top:10px}
 .progress.red-bar>div{background:var(--red)}
-.debt-actions{display:flex;align-items:center;gap:18px;margin-top:16px}
-.debt-pay-btn{width:auto;flex:1;margin-top:0;padding:13px 18px;font-size:15px;border-radius:14px}
+.debt-actions{display:flex;align-items:center;gap:14px;margin-top:10px}
+.debt-pay-btn{width:auto;flex:1;margin-top:0;padding:9px 14px;font-size:13.5px;border-radius:12px}
 .text-btn{color:#14532d;font-weight:800;font-size:15px;padding:10px 4px}
+.debt-card .text-btn{font-size:13.5px;padding:6px 2px}
 .settled-tag{flex:1;color:var(--green);font-weight:800;font-size:15px}
+.debt-card .settled-tag{font-size:13.5px}
 .debt-direction{font-size:14.5px;font-weight:800;margin:2px 0 4px}
 .form-actions{margin-top:20px}
 .history-row{display:flex;align-items:center;gap:10px;background:var(--card);
