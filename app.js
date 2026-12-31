@@ -788,7 +788,7 @@ function openQuickAdd() {
     ${opt('add-income', '↓', 'Income', 'Salary, business, other income', 'green-bg')}
     ${opt('add-expense', '↑', 'Expense', 'Food, travel, bills, shopping', 'red-bg')}
     ${opt('add-debt-entry', '🤝', 'Debt entry', 'Money given, received, borrowed or repaid', 'blue-bg')}
-    ${opt('add-debt', '👤', 'New debt', 'Money to receive or to give')}
+    ${opt('goto-debts', '👤', 'New debt', 'Choose To receive or To give')}
     ${opt('add-loan-choose', '🏦', 'New loan', 'EMI, gold loan or vehicle loan', 'gold-bg')}`);
 }
 
@@ -863,7 +863,7 @@ function openDebtEntryForm(personId, kind, existing) {
   if (!state.persons.length) {
     openSheet(`${sheetHead('Debt entry')}
       <div class="empty"><div class="big">🤝</div><h3>No debts yet</h3><p>Add a debt first.</p></div>
-      <button class="btn" data-action="add-debt">Add debt</button>`);
+      <button class="btn" data-action="goto-debts">Add debt</button>`);
     return;
   }
   const person = state.persons.find((p) => p.id === form.chips.personId);
@@ -884,13 +884,11 @@ function openDebtEntryForm(personId, kind, existing) {
 }
 
 function openNewDebtForm() {
-  form = { type: 'new-debt', data: {}, chips: { direction: debtTab } };
-  const dir = form.chips.direction;
+  const direction = debtTab === 'i_owe' ? 'i_owe' : 'owed_to_me';
+  form = { type: 'new-debt', data: { direction }, chips: {} };
+  const receive = direction === 'owed_to_me';
   openSheet(`<div class="compact-sheet">${sheetHead('New debt')}
-    <div class="field"><label>Type</label><div class="type-opts">
-      <button class="chip type-opt ${dir === 'i_owe' ? 'active red-c' : ''}" data-action="chip" data-name="direction" data-id="i_owe">To give <span class="type-sub">I took, I must return</span></button>
-      <button class="chip type-opt ${dir === 'owed_to_me' ? 'active' : ''}" data-action="chip" data-name="direction" data-id="owed_to_me">To receive <span class="type-sub">I gave, they must return</span></button>
-    </div></div>
+    <p class="debt-direction ${receive ? 'green' : 'red'}">${receive ? 'To receive — I gave, they must return' : 'To give — I took, I must return'}</p>
     ${textField('f-name', 'Person name', '', 'e.g. Rahul')}
     ${amountField('')}
     ${textField('f-date', 'Date', todayISO(), '', 'date')}
@@ -1127,7 +1125,7 @@ function saveNewDebt() {
   if (!name) return toast('Enter person name');
   const amount = numVal('f-amount');
   if (amount <= 0) return toast('Enter an amount');
-  const direction = form.chips.direction === 'i_owe' ? 'i_owe' : 'owed_to_me';
+  const direction = form.data.direction === 'i_owe' ? 'i_owe' : 'owed_to_me';
   const date = val('f-date') || todayISO();
   const note = val('f-note');
   const person = {
@@ -1390,6 +1388,8 @@ if (typeof document !== 'undefined') document.addEventListener('click', async (e
     case 'transfer': openTransferForm(null); break;
     case 'add-account': openAccountForm(null); break;
     case 'edit-account': openAccountForm(state.accounts.find((a) => a.id === id)); break;
+    case 'goto-debts':
+      closeSheet(); view = { tab: 'debts', detail: null }; render(); break;
     case 'add-person':
     case 'add-debt': openNewDebtForm(); break;
     case 'debt-add-payment': openDebtPaymentForm(id); break;
