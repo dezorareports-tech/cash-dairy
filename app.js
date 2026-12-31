@@ -764,13 +764,6 @@ function accountOptions(includeNone, noneLabel) {
   const opts = state.accounts.map((a) => ({ value: a.id, label: a.name }));
   return includeNone ? [{ value: '', label: noneLabel || 'None' }].concat(opts) : opts;
 }
-function accountSelectField(label, selected) {
-  return `<div class="field"><label>${label}</label>
-    <select id="f-account" class="select-input">
-      <option value="" ${!selected ? 'selected' : ''}>Not linked to any account</option>
-      ${state.accounts.map((a) => `<option value="${esc(a.id)}" ${a.id === selected ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
-    </select></div>`;
-}
 function val(id) {
   const el = document.getElementById(id);
   return el ? el.value.trim() : '';
@@ -885,14 +878,14 @@ function openDebtEntryForm(personId, kind, existing) {
 
 function openNewDebtForm() {
   const direction = debtTab === 'i_owe' ? 'i_owe' : 'owed_to_me';
-  form = { type: 'new-debt', data: { direction }, chips: {} };
+  form = { type: 'new-debt', data: { direction }, chips: { accountId: '' } };
   const receive = direction === 'owed_to_me';
   openSheet(`<div class="compact-sheet">${sheetHead('New debt')}
     <p class="debt-direction ${receive ? 'green' : 'red'}">${receive ? 'To receive — I gave, they must return' : 'To give — I took, I must return'}</p>
     ${textField('f-name', 'Person name', '', 'e.g. Rahul')}
     ${amountField('')}
     ${textField('f-date', 'Date', todayISO(), '', 'date')}
-    ${accountSelectField('Money moved from/to account (optional)', '')}
+    ${chipField('Link to account (optional)', 'accountId', accountOptions(true), form.chips.accountId)}
     <p class="hint">Linking adjusts that account's balance automatically.</p>
     ${textField('f-note', 'Note (optional)', '', 'e.g. Phone repair')}
     <div class="btn-row form-actions">
@@ -905,12 +898,12 @@ function openDebtPaymentForm(personId) {
   const person = state.persons.find((p) => p.id === personId);
   if (!person) return;
   const d = debtSummary(state, personId);
-  form = { type: 'debt-payment', data: { personId }, chips: {} };
+  form = { type: 'debt-payment', data: { personId }, chips: { accountId: '' } };
   openSheet(`${sheetHead('Add payment')}
     <p class="sub">${esc(person.name)} · Balance ${money(Math.max(0, d.balance))}</p>
     ${amountField('')}
     ${textField('f-date', 'Date', todayISO(), '', 'date')}
-    ${accountSelectField('Money moved from/to account (optional)', '')}
+    ${chipField('Link to account (optional)', 'accountId', accountOptions(true), form.chips.accountId)}
     <p class="hint">Linking adjusts that account's balance automatically.</p>
     ${textField('f-note', 'Note (optional)', '', '')}
     <div class="btn-row form-actions">
@@ -1134,7 +1127,7 @@ function saveNewDebt() {
   state.persons.push(person);
   state.debtEntries.push({
     id: uid(), created: Date.now(), personId: person.id, kind: 'added', amount,
-    accountId: val('f-account') || null, date, note
+    accountId: form.chips.accountId || null, date, note
   });
   debtTab = direction;
   view = { tab: 'debts', detail: null };
@@ -1148,7 +1141,7 @@ function saveDebtPayment() {
   if (amount > outstanding) return toast('Payment is more than balance ' + inr(Math.max(0, outstanding)));
   state.debtEntries.push({
     id: uid(), created: Date.now(), personId, kind: 'payment', amount,
-    accountId: val('f-account') || null,
+    accountId: form.chips.accountId || null,
     date: val('f-date') || todayISO(), note: val('f-note')
   });
   afterSave('Payment saved');

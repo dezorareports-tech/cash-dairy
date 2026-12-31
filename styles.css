@@ -97,8 +97,8 @@ h2{font-size:17px;margin:0;font-weight:750}
 .amount-wrap .rs{font-size:26px;font-weight:800;color:var(--muted)}
 .amount-wrap input{flex:1;min-width:0;background:none;border:none;outline:none;font-size:32px;font-weight:850;padding:8px 0}
 .chips{display:flex;flex-wrap:wrap;gap:9px}
-.chip{padding:10px 15px;border-radius:999px;background:var(--card);border:1px solid var(--border);
-  font-size:14px;font-weight:700;color:var(--muted)}
+.chip{padding:13px 21px;border-radius:999px;background:var(--card);border:1px solid var(--border);
+  font-size:15.5px;font-weight:700;color:var(--muted)}
 .chip.active{background:rgba(22,163,74,.12);border-color:var(--green);color:var(--green)}
 .chip.active.red-c{background:rgba(220,38,38,.10);border-color:var(--red);color:var(--red)}
 .quick-opt{display:flex;gap:14px;align-items:center;width:100%;text-align:left;background:var(--card);
@@ -157,9 +157,6 @@ h2{font-size:17px;margin:0;font-weight:750}
 .text-btn{color:#14532d;font-weight:800;font-size:15px;padding:10px 4px}
 .settled-tag{flex:1;color:var(--green);font-weight:800;font-size:15px}
 .debt-direction{font-size:14.5px;font-weight:800;margin:2px 0 4px}
-.select-input{width:100%;background:var(--card);border:1px solid var(--border);border-radius:14px;
-  padding:14px;font-size:16px;outline:none;appearance:none;-webkit-appearance:none}
-.select-input:focus{border-color:var(--green)}
 .form-actions{margin-top:20px}
 .history-row{display:flex;align-items:center;gap:10px;background:var(--card);
   border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;margin-bottom:10px}
