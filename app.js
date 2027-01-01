@@ -89,7 +89,7 @@ function accountBalance(state, accountId) {
     if (e.accountId === accountId) bal += debtEntryAccountEffect(state, e);
   }
   for (const p of state.loanPayments) {
-    if (p.accountId === accountId) bal -= Number(p.amount) || 0;
+    if (p.kind !== 'card-spend' && p.accountId === accountId) bal -= Number(p.amount) || 0;
   }
   return round2(bal);
 }
@@ -196,7 +196,28 @@ function firstDueDate(loan) {
   if (candidate < start) return addMonths(candidate, 1);
   return candidate;
 }
+function creditOutstanding(state, loan) {
+  let out = Number(loan.outstanding) || 0;
+  for (const p of state.loanPayments) {
+    if (p.loanId !== loan.id) continue;
+    if (p.kind === 'card-spend') out += Number(p.amount) || 0;
+    else if (p.kind === 'card-payment') out -= Number(p.amount) || 0;
+  }
+  return round2(out);
+}
+function creditAvailable(state, loan) {
+  return round2((Number(loan.creditLimit) || 0) - creditOutstanding(state, loan));
+}
+function creditDueAmount(state, loan) {
+  const out = Math.max(0, creditOutstanding(state, loan));
+  const min = Number(loan.minimumDue) || 0;
+  return round2(min > 0 ? Math.min(min, out) : out);
+}
 function loanNextDue(state, loan) {
+  if (loan.type === 'credit') {
+    if (creditOutstanding(state, loan) <= 0) return null;
+    return loan.dueDate ? parseISO(loan.dueDate) : null;
+  }
   if (loan.type === 'gold') {
     if (goldPrincipalOutstanding(state, loan) <= 0) return null;
     const interestPaid = state.loanPayments.filter((p) => p.loanId === loan.id && p.kind === 'interest').length;
@@ -208,6 +229,9 @@ function loanNextDue(state, loan) {
   return addMonths(firstDueDate(loan), paid);
 }
 function loanRemaining(state, loan) {
+  if (loan.type === 'credit') {
+    return { instalments: null, amount: Math.max(0, creditOutstanding(state, loan)) };
+  }
   if (loan.type === 'gold') {
     return { instalments: null, amount: goldPrincipalOutstanding(state, loan) };
   }
@@ -225,7 +249,8 @@ function upcomingDues(state, today) {
   for (const loan of state.loans) {
     const due = loanNextDue(state, loan);
     if (!due) continue;
-    const amount = loan.type === 'gold' ? goldMonthlyInterest(state, loan) : (Number(loan.emiAmount) || 0);
+    const amount = loan.type === 'gold' ? goldMonthlyInterest(state, loan)
+      : loan.type === 'credit' ? creditDueAmount(state, loan) : (Number(loan.emiAmount) || 0);
     list.push({ loan, due, dueISO: todayISO(due), amount, overdue: due < t });
   }
   list.sort((a, b) => a.due - b.due);
@@ -238,6 +263,7 @@ function runAutoDeduct(state, today) {
   const t = today ? parseISO(today) : parseISO(todayISO());
   let created = 0;
   for (const loan of state.loans) {
+    if (loan.type === 'credit') continue; // card payments are recorded manually
     if (!loan.linkedAccountId) continue;
     if (!state.accounts.some((a) => a.id === loan.linkedAccountId)) continue;
     let guard = 0;
@@ -265,6 +291,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     defaultState, accountBalance, totals, monthSummary, personOutstanding,
     debtTotals, debtSummary, debtEntryAccountEffect, loanPaidCount, goldPrincipalOutstanding, goldMonthlyInterest,
+    creditOutstanding, creditAvailable, creditDueAmount,
     loanNextDue, loanRemaining, upcomingDues, runAutoDeduct, todayISO, fmtDate, fmtShortDate
   };
 }
@@ -371,12 +398,13 @@ function activityRow(item) {
   const p = item.ref;
   const loan = state.loans.find((l) => l.id === p.loanId);
   if (!loan) return '';
-  const kindLabel = p.kind === 'interest' ? 'Interest' : p.kind === 'principal' ? 'Principal' : 'EMI';
+  const kindLabel = p.kind === 'interest' ? 'Interest' : p.kind === 'principal' ? 'Principal'
+    : p.kind === 'card-payment' ? 'Card payment' : p.kind === 'card-spend' ? 'Card spend' : 'EMI';
   return `<button class="row-card" data-action="open-loan" data-id="${loan.id}">
-    <span class="avatar ${loan.type === 'gold' ? 'gold-bg' : 'blue-bg'}">${loan.type === 'gold' ? '🪙' : loan.type === 'vehicle' ? '🚗' : '🏦'}</span>
+    <span class="avatar ${loan.type === 'gold' ? 'gold-bg' : 'blue-bg'}">${loanIcon(loan)}</span>
     <span class="row-main"><span class="row-title">${esc(loan.name)} · ${kindLabel}</span>
-    <span class="row-sub">${fmtDate(p.date)}${p.auto ? ' · Auto-deduct' : ''}${p.accountId ? ' · ' + esc(accountName(p.accountId)) : ''}</span></span>
-    <span class="row-amount red">−${money(p.amount)}</span></button>`;
+    <span class="row-sub">${fmtDate(p.date)}${p.auto ? ' · Auto-deduct' : ''}${p.accountId ? ' · ' + esc(accountName(p.accountId)) : ''}${p.note && !p.auto ? ' · ' + esc(p.note) : ''}</span></span>
+    <span class="row-amount ${p.kind === 'card-spend' ? '' : 'red'}">${p.kind === 'card-spend' ? '+' : '−'}${money(p.amount)}</span></button>`;
 }
 
 function dueTag(dueISO) {
@@ -420,9 +448,9 @@ function renderHome() {
   <div class="section-head"><h2>Upcoming dues</h2></div>
   ${dues.map((d) => `
     <button class="row-card" data-action="open-loan" data-id="${d.loan.id}">
-      <span class="avatar ${d.loan.type === 'gold' ? 'gold-bg' : 'blue-bg'}">${d.loan.type === 'gold' ? '🪙' : d.loan.type === 'vehicle' ? '🚗' : '🏦'}</span>
+      <span class="avatar ${d.loan.type === 'gold' ? 'gold-bg' : 'blue-bg'}">${loanIcon(d.loan)}</span>
       <span class="row-main"><span class="row-title">${esc(d.loan.name)}</span>
-      <span class="row-sub">Due ${fmtDate(d.dueISO)}</span></span>
+      <span class="row-sub">${d.loan.type === 'credit' && (Number(d.loan.minimumDue) || 0) > 0 ? 'Minimum due · ' : ''}Due ${fmtDate(d.dueISO)}</span></span>
       ${dueTag(d.dueISO)}
       <span class="row-amount">${money(d.amount)}</span>
     </button>`).join('')}` : ''}
@@ -490,18 +518,24 @@ function renderDebts() {
   `;
 }
 
-function loanIcon(loan) { return loan.type === 'gold' ? '🪙' : loan.type === 'vehicle' ? '🚗' : '🏦'; }
+function loanIcon(loan) {
+  return loan.type === 'gold' ? '🪙' : loan.type === 'vehicle' ? '🚗'
+    : loan.type === 'credit' ? '💳' : loan.type === 'home' ? '🏠' : '🏦';
+}
 function loanTypeLabel(loan) {
-  return loan.type === 'gold' ? 'Gold loan' : loan.type === 'vehicle' ? 'Vehicle loan' : 'Monthly EMI';
+  return loan.type === 'gold' ? 'Gold loan' : loan.type === 'vehicle' ? 'Vehicle loan'
+    : loan.type === 'credit' ? 'Credit card' : loan.type === 'home' ? 'Home loan' : 'Monthly EMI';
 }
 function monthlyOutflow() {
   let sum = 0, active = 0;
   for (const loan of state.loans) {
     const rem = loanRemaining(state, loan);
-    const isActive = loan.type === 'gold' ? rem.amount > 0 : (rem.instalments === null || rem.instalments > 0);
+    const isActive = (loan.type === 'gold' || loan.type === 'credit')
+      ? rem.amount > 0 : (rem.instalments === null || rem.instalments > 0);
     if (!isActive) continue;
     active++;
-    sum += loan.type === 'gold' ? goldMonthlyInterest(state, loan) : (Number(loan.emiAmount) || 0);
+    sum += loan.type === 'gold' ? goldMonthlyInterest(state, loan)
+      : loan.type === 'credit' ? creditDueAmount(state, loan) : (Number(loan.emiAmount) || 0);
   }
   return { sum: round2(sum), active };
 }
@@ -510,7 +544,7 @@ function renderLoans() {
   const mo = monthlyOutflow();
   const dues = upcomingDues(state);
   return `
-  <div class="topbar"><div><h1>Loans</h1><div class="sub">EMI, gold &amp; vehicle loans</div></div></div>
+  <div class="topbar"><div><h1>Loans</h1><div class="sub">EMI, gold, vehicle, home loans &amp; credit cards</div></div></div>
   <div class="grid2">
     <div class="card"><div class="stat-label">Monthly outflow</div><div class="stat-value">${money(mo.sum)}</div></div>
     <div class="card"><div class="stat-label">Active loans</div><div class="stat-value">${mo.active}</div></div>
@@ -529,7 +563,11 @@ function renderLoans() {
   <div class="section-head"><h2>All loans</h2><span class="count">${state.loans.length} total</span></div>
   ${state.loans.map((loan) => {
     const rem = loanRemaining(state, loan);
-    const sub = loan.type === 'gold'
+    const sub = loan.type === 'credit'
+      ? rem.amount > 0
+        ? `Outstanding ${money(rem.amount)} · Available ${money(creditAvailable(state, loan))}${loan.dueDate ? ' · Due ' + fmtDate(loan.dueDate) : ''}`
+        : `Settled · Available ${money(creditAvailable(state, loan))}`
+      : loan.type === 'gold'
       ? `Principal outstanding ${money(rem.amount)} · Interest ${money(goldMonthlyInterest(state, loan))}/month`
       : rem.instalments === null
         ? `${loanPaidCount(state, loan)} instalments paid`
@@ -655,7 +693,19 @@ function renderLoanDetail(id) {
   const payments = state.loanPayments.filter((p) => p.loanId === id)
     .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.created || 0) - (a.created || 0)));
   let rows = '';
-  if (loan.type === 'gold') {
+  if (loan.type === 'credit') {
+    const out = creditOutstanding(state, loan);
+    const usedPct = (Number(loan.creditLimit) || 0) > 0
+      ? Math.min(100, Math.max(0, out / Number(loan.creditLimit) * 100)) : 0;
+    rows = `
+      ${loan.lender ? `<div class="kv"><span class="k">Bank</span><span class="v">${esc(loan.lender)}</span></div>` : ''}
+      <div class="kv"><span class="k">Outstanding</span><span class="v ${out > 0 ? 'red' : 'green'}">${money(Math.max(0, out))}</span></div>
+      <div class="kv"><span class="k">Credit limit</span><span class="v">${money(loan.creditLimit)}</span></div>
+      <div class="kv"><span class="k">Available limit</span><span class="v green">${money(creditAvailable(state, loan))}</span></div>
+      ${(Number(loan.minimumDue) || 0) > 0 ? `<div class="kv"><span class="k">Minimum amount due</span><span class="v">${money(creditDueAmount(state, loan))}</span></div>` : ''}
+      <div class="progress red-bar"><div style="width:${usedPct}%"></div></div>
+      ${out <= 0 ? '<p class="sub" style="margin-top:12px">✓ Settled — nothing to pay</p>' : ''}`;
+  } else if (loan.type === 'gold') {
     rows = `
       <div class="kv"><span class="k">Principal outstanding</span><span class="v gold">${money(rem.amount)}</span></div>
       <div class="kv"><span class="k">Interest rate</span><span class="v">${loan.interestRate || 0}% / year</span></div>
@@ -666,6 +716,7 @@ function renderLoanDetail(id) {
     const paid = loanPaidCount(state, loan);
     rows = `
       ${loan.vehicle ? `<div class="kv"><span class="k">Vehicle</span><span class="v">${esc(loan.vehicle)}</span></div>` : ''}
+      ${loan.property ? `<div class="kv"><span class="k">Home / property</span><span class="v">${esc(loan.property)}</span></div>` : ''}
       ${loan.lender ? `<div class="kv"><span class="k">Lender</span><span class="v">${esc(loan.lender)}</span></div>` : ''}
       ${loan.principal ? `<div class="kv"><span class="k">Principal</span><span class="v">${money(loan.principal)}</span></div>` : ''}
       <div class="kv"><span class="k">Monthly EMI</span><span class="v">${money(loan.emiAmount)}</span></div>
@@ -677,25 +728,29 @@ function renderLoanDetail(id) {
   ${backHeader(loan.name, loanTypeLabel(loan))}
   <div class="card">
     ${rows}
-    <div class="kv"><span class="k">Next due</span><span class="v">${due ? fmtDate(todayISO(due)) : 'Completed'}</span></div>
-    <div class="kv"><span class="k">Auto-deduct</span><span class="v">${loan.linkedAccountId ? esc(accountName(loan.linkedAccountId)) : 'Off'}</span></div>
+    <div class="kv"><span class="k">${loan.type === 'credit' ? 'Due date' : 'Next due'}</span><span class="v">${due ? fmtDate(todayISO(due)) : (loan.type === 'credit' ? 'Settled' : 'Completed')}</span></div>
+    <div class="kv"><span class="k">${loan.type === 'credit' ? 'Pay from account' : 'Auto-deduct'}</span><span class="v">${loan.linkedAccountId ? esc(accountName(loan.linkedAccountId)) : 'Off'}</span></div>
   </div>
-  ${loan.type === 'gold' ? `
+  ${loan.type === 'credit' ? `
+  <div class="btn-row">
+    <button class="btn" data-action="loan-payment" data-id="${id}" data-kind="card-payment">Record payment</button>
+    <button class="btn dark" data-action="loan-payment" data-id="${id}" data-kind="card-spend">Add spend</button>
+  </div>` : loan.type === 'gold' ? `
   <div class="btn-row">
     <button class="btn" data-action="loan-payment" data-id="${id}" data-kind="interest">Pay interest</button>
     <button class="btn dark" data-action="loan-payment" data-id="${id}" data-kind="principal">Pay principal</button>
   </div>` : `
   <button class="btn" data-action="loan-payment" data-id="${id}" data-kind="emi">Record EMI payment</button>`}
-  <div class="section-head"><h2>Payment history</h2></div>
+  <div class="section-head"><h2>${loan.type === 'credit' ? 'Payments &amp; spends' : 'Payment history'}</h2></div>
   ${payments.length ? payments.map((p) => `
     <button class="row-card" data-action="edit-loan-payment" data-id="${p.id}">
-      <span class="avatar green-bg">✓</span>
-      <span class="row-main"><span class="row-title">${p.kind === 'interest' ? 'Interest paid' : p.kind === 'principal' ? 'Principal paid' : 'EMI paid'}</span>
+      <span class="avatar ${p.kind === 'card-spend' ? 'red-bg' : 'green-bg'}">${p.kind === 'card-spend' ? '💳' : '✓'}</span>
+      <span class="row-main"><span class="row-title">${p.kind === 'interest' ? 'Interest paid' : p.kind === 'principal' ? 'Principal paid' : p.kind === 'card-payment' ? 'Card payment' : p.kind === 'card-spend' ? 'Card spend' : 'EMI paid'}</span>
       <span class="row-sub">${fmtDate(p.date)}${p.auto ? ' · Auto-deduct' : ''}${p.accountId ? ' · ' + esc(accountName(p.accountId)) : ''}${p.note && !p.auto ? ' · ' + esc(p.note) : ''}</span></span>
       <span class="row-amount">${money(p.amount)}</span></button>`).join('')
   : '<div class="card empty"><div class="big">🧾</div><h3>No payments yet</h3><p>Payments you record will appear here.</p></div>'}
-  <button class="btn dark" data-action="edit-loan" data-id="${id}">Edit loan</button>
-  <button class="btn danger" data-action="delete-loan" data-id="${id}">Delete loan</button>
+  <button class="btn dark" data-action="edit-loan" data-id="${id}">Edit ${loan.type === 'credit' ? 'card' : 'loan'}</button>
+  <button class="btn danger" data-action="delete-loan" data-id="${id}">Delete ${loan.type === 'credit' ? 'card' : 'loan'}</button>
   `;
 }
 
@@ -712,7 +767,7 @@ function renderSettings() {
   </div>
   <div class="card">
     <div class="set-row">
-      <span class="row-main"><span class="row-title">EMI &amp; loan reminders</span>
+      <span class="row-main"><span class="row-title">EMI, loan &amp; card reminders</span>
       <span class="row-sub">Show upcoming dues on Home</span></span>
       <button class="switch ${s.reminders ? 'on' : ''}" data-action="toggle-reminders" aria-label="Toggle reminders"></button>
     </div>
@@ -787,7 +842,7 @@ function openQuickAdd() {
     ${opt('add-expense', '↑', 'Expense', 'Food, travel, bills, shopping', 'red-bg')}
     ${opt('add-debt-entry', '🤝', 'Debt entry', 'Money given, received, borrowed or repaid', 'blue-bg')}
     ${opt('goto-debts', '👤', 'New debt', 'Choose To receive or To give')}
-    ${opt('add-loan-choose', '🏦', 'New loan', 'EMI, gold loan or vehicle loan', 'gold-bg')}`);
+    ${opt('add-loan-choose', '🏦', 'New loan / card', 'EMI, gold, vehicle, home loan or credit card', 'gold-bg')}`);
 }
 
 function openTransactionForm(type, existing, presetAccountId) {
@@ -964,7 +1019,9 @@ function openLoanChoose() {
   openSheet(`${sheetHead('Add a loan')}
     ${opt('emi', '🏦', 'Monthly EMI', 'Bank, personal and other loans', 'blue-bg')}
     ${opt('gold', '🪙', 'Gold loan', 'Interest-only, bullet repayment', 'gold-bg')}
-    ${opt('vehicle', '🚗', 'Vehicle loan', 'Car, bike and other vehicle EMIs', 'blue-bg')}`);
+    ${opt('vehicle', '🚗', 'Vehicle loan', 'Car, bike and other vehicle EMIs', 'blue-bg')}
+    ${opt('home', '🏠', 'Home loan', 'Housing loan EMI, due dates and balance', 'green-bg')}
+    ${opt('credit', '💳', 'Credit card', 'Limit, outstanding, minimum due and spends', 'red-bg')}`);
 }
 
 function openLoanForm(type, existing) {
@@ -973,15 +1030,30 @@ function openLoanForm(type, existing) {
   form = { type: 'loan', data: { id: l.id || null, loanType },
     chips: { linkedAccountId: l.linkedAccountId || '' } };
   const title = (existing ? 'Edit ' : 'Add ') +
-    (loanType === 'gold' ? 'gold loan' : loanType === 'vehicle' ? 'vehicle loan' : 'EMI loan');
-  let fields = textField('f-name', 'Loan name', l.name,
-    loanType === 'gold' ? 'e.g. Gold loan – Muthoot' : loanType === 'vehicle' ? 'e.g. Car loan – HDFC' : 'e.g. Home loan – SBI');
+    (loanType === 'gold' ? 'gold loan' : loanType === 'vehicle' ? 'vehicle loan'
+      : loanType === 'home' ? 'home loan' : loanType === 'credit' ? 'credit card' : 'EMI loan');
+  let fields = textField('f-name', loanType === 'credit' ? 'Card name' : 'Loan name', l.name,
+    loanType === 'gold' ? 'e.g. Gold loan – Muthoot' : loanType === 'vehicle' ? 'e.g. Car loan – HDFC'
+      : loanType === 'home' ? 'e.g. Home loan – SBI' : loanType === 'credit' ? 'e.g. HDFC Credit Card' : 'e.g. Personal loan – SBI');
   if (loanType === 'vehicle') {
     fields += textField('f-vehicle', 'Vehicle (optional)', l.vehicle, 'e.g. Creta KL-10 AB 1234');
     fields += textField('f-lender', 'Lender (optional)', l.lender, 'e.g. HDFC Bank');
   }
+  if (loanType === 'home') {
+    fields += textField('f-property', 'Home / property (optional)', l.property, 'e.g. Home – Kodampuzha');
+    fields += textField('f-lender', 'Lender / bank (optional)', l.lender, 'e.g. SBI');
+  }
+  if (loanType === 'credit') fields += textField('f-lender', 'Bank (optional)', l.lender, 'e.g. HDFC Bank');
   if (loanType === 'emi') fields += textField('f-lender', 'Lender (optional)', l.lender, 'e.g. SBI');
-  if (loanType === 'gold') {
+  if (loanType === 'credit') {
+    fields += `<div class="field"><label>Credit limit (₹)</label>
+      <input id="f-limit" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${l.creditLimit || ''}"></div>
+      <div class="field"><label>${existing ? 'Opening outstanding (₹)' : 'Current outstanding / bill amount (₹)'}</label>
+      <input id="f-outstanding" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${l.outstanding || ''}"></div>
+      <div class="field"><label>Minimum amount due (₹, optional)</label>
+      <input id="f-min-due" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${l.minimumDue || ''}"></div>
+      ${textField('f-due-date', 'Due date', l.dueDate || todayISO(), '', 'date')}`;
+  } else if (loanType === 'gold') {
     fields += `<div class="field"><label>Principal (₹)</label>
       <input id="f-principal" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${l.principal || ''}"></div>
       <div class="field"><label>Interest rate (% per year)</label>
@@ -992,22 +1064,25 @@ function openLoanForm(type, existing) {
       <div class="field"><label>Term (months, optional)</label>
       <input id="f-term" type="number" inputmode="numeric" min="0" placeholder="e.g. 12" value="${l.termMonths || ''}"></div>`;
   } else {
-    fields += `<div class="field"><label>Principal (₹, optional)</label>
+    fields += `<div class="field"><label>${loanType === 'home' ? 'Loan amount / principal (₹)' : 'Principal (₹, optional)'}</label>
       <input id="f-principal" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${l.principal || ''}"></div>
       <div class="field"><label>Monthly EMI (₹)</label>
       <input id="f-emi" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${l.emiAmount || ''}"></div>
       <div class="field"><label>Due day of month (1–31)</label>
       <input id="f-due-day" type="number" inputmode="numeric" min="1" max="31" placeholder="e.g. 5" value="${l.dueDay || ''}"></div>
       ${textField('f-start', 'Start date', l.startDate || todayISO(), '', 'date')}
-      <div class="field"><label>Total instalments</label>
-      <input id="f-total-inst" type="number" inputmode="numeric" min="0" placeholder="e.g. 60" value="${l.totalInstalments || ''}"></div>
+      <div class="field"><label>Total instalments (months)</label>
+      <input id="f-total-inst" type="number" inputmode="numeric" min="0" placeholder="${loanType === 'home' ? 'e.g. 240' : 'e.g. 60'}" value="${l.totalInstalments || ''}"></div>
       <div class="field"><label>Instalments already paid</label>
       <input id="f-paid-inst" type="number" inputmode="numeric" min="0" placeholder="0" value="${l.paidInstalments || ''}"></div>`;
   }
-  fields += chipField('Link to account (auto-deduct)', 'linkedAccountId', accountOptions(true), form.chips.linkedAccountId);
-  fields += `<p class="hint">If linked, the ${loanType === 'gold' ? 'monthly interest' : 'EMI'} is deducted from that account on the due day when you open the app, and marked paid automatically.</p>`;
+  fields += chipField(loanType === 'credit' ? 'Link to account (optional)' : 'Link to account (auto-deduct)',
+    'linkedAccountId', accountOptions(true), form.chips.linkedAccountId);
+  fields += loanType === 'credit'
+    ? '<p class="hint">Payments you record will default to this account. Card spends only increase the outstanding — they are not counted as expense.</p>'
+    : `<p class="hint">If linked, the ${loanType === 'gold' ? 'monthly interest' : 'EMI'} is deducted from that account on the due day when you open the app, and marked paid automatically.</p>`;
   openSheet(`${sheetHead(title)}${fields}
-    <button class="btn" data-action="save-loan">${existing ? 'Save loan' : 'Add loan'}</button>`);
+    <button class="btn" data-action="save-loan">${existing ? 'Save' : 'Add'} ${loanType === 'credit' ? 'card' : 'loan'}</button>`);
   if (loanType === 'gold') {
     const recalc = () => {
       const el = document.getElementById('gold-calc');
@@ -1024,21 +1099,25 @@ function openLoanPaymentForm(loanId, kind, existing) {
   const p = existing || {};
   const loan = state.loans.find((l) => l.id === (loanId || p.loanId));
   if (!loan) return;
-  const payKind = kind || p.kind || (loan.type === 'gold' ? 'interest' : 'emi');
+  const payKind = kind || p.kind || (loan.type === 'gold' ? 'interest' : loan.type === 'credit' ? 'card-payment' : 'emi');
+  const isSpend = payKind === 'card-spend';
   const defaultAmount = p.amount ||
     (payKind === 'interest' ? goldMonthlyInterest(state, loan)
-      : payKind === 'emi' ? loan.emiAmount : '');
+      : payKind === 'emi' ? loan.emiAmount
+      : payKind === 'card-payment' ? creditDueAmount(state, loan) : '');
   form = { type: 'loan-payment', data: { id: p.id || null, loanId: loan.id, kind: payKind },
-    chips: { accountId: p.accountId || loan.linkedAccountId || '' } };
-  const title = payKind === 'interest' ? 'Pay interest' : payKind === 'principal' ? 'Pay principal' : 'Record EMI payment';
+    chips: { accountId: isSpend ? '' : (p.accountId || loan.linkedAccountId || '') } };
+  const title = payKind === 'interest' ? 'Pay interest' : payKind === 'principal' ? 'Pay principal'
+    : payKind === 'card-payment' ? 'Record card payment' : isSpend ? 'Add card spend' : 'Record EMI payment';
   openSheet(`${sheetHead(title)}
-    <p class="sub">${esc(loan.name)}</p>
+    <p class="sub">${esc(loan.name)}${loan.type === 'credit' ? ' · Outstanding ' + money(Math.max(0, creditOutstanding(state, loan))) : ''}</p>
     ${amountField(defaultAmount)}
-    ${chipField('Pay from account (optional)', 'accountId', accountOptions(true), form.chips.accountId)}
+    ${isSpend ? '<p class="hint">This increases the card outstanding only. It is not counted as expense.</p>'
+      : chipField('Link to account (optional)', 'accountId', accountOptions(true), form.chips.accountId)}
     ${textField('f-date', 'Date', p.date || todayISO(), '', 'date')}
-    ${textField('f-note', 'Note (optional)', p.auto ? '' : p.note, '')}
-    <button class="btn" data-action="save-loan-payment">Save payment</button>
-    ${existing ? '<button class="btn danger" data-action="delete-loan-payment">Delete payment</button>' : ''}`);
+    ${textField('f-note', 'Note (optional)', p.auto ? '' : p.note, isSpend ? 'e.g. Shopping' : '')}
+    <button class="btn" data-action="save-loan-payment">Save ${isSpend ? 'spend' : 'payment'}</button>
+    ${existing ? `<button class="btn danger" data-action="delete-loan-payment">Delete ${isSpend ? 'spend' : 'payment'}</button>` : ''}`);
 }
 
 function openConfirm(title, message, confirmAction, confirmLabel) {
@@ -1153,21 +1232,31 @@ function saveDebtPayment() {
 }
 function saveLoan() {
   const name = val('f-name');
-  if (!name) return toast('Enter loan name');
   const loanType = form.data.loanType;
+  if (!name) return toast(loanType === 'credit' ? 'Enter card name' : 'Enter loan name');
   const data = {
     type: loanType, name,
-    lender: val('f-lender'), vehicle: val('f-vehicle'),
+    lender: val('f-lender'), vehicle: val('f-vehicle'), property: val('f-property'),
     principal: numVal('f-principal'),
     startDate: val('f-start') || todayISO(),
     linkedAccountId: form.chips.linkedAccountId || null
   };
-  if (loanType === 'gold') {
+  if (loanType === 'credit') {
+    data.creditLimit = numVal('f-limit');
+    if (data.creditLimit <= 0) return toast('Enter credit limit');
+    data.outstanding = Math.max(0, numVal('f-outstanding'));
+    data.minimumDue = Math.max(0, numVal('f-min-due'));
+    data.dueDate = val('f-due-date') || todayISO();
+    data.principal = 0; data.emiAmount = 0; data.dueDay = null;
+    data.totalInstalments = null; data.paidInstalments = 0;
+    data.interestRate = null; data.termMonths = null;
+  } else if (loanType === 'gold') {
     if (data.principal <= 0) return toast('Enter principal amount');
     data.interestRate = numVal('f-rate');
     data.termMonths = parseInt(val('f-term'), 10) || null;
     data.emiAmount = 0; data.dueDay = null; data.totalInstalments = null; data.paidInstalments = 0;
   } else {
+    if (loanType === 'home' && data.principal <= 0) return toast('Enter loan amount');
     data.emiAmount = numVal('f-emi');
     if (data.emiAmount <= 0) return toast('Enter EMI amount');
     data.dueDay = Math.min(31, Math.max(1, parseInt(val('f-due-day'), 10) || parseISO(data.startDate).getDate()));
@@ -1187,12 +1276,21 @@ function saveLoan() {
   closeSheet();
   view = { tab: 'loans', detail: { kind: 'loan', id: loan.id } };
   refresh();
-  toast('Loan saved');
+  toast(loanType === 'credit' ? 'Card saved' : 'Loan saved');
 }
 function saveLoanPayment() {
   const amount = numVal('f-amount');
   if (amount <= 0) return toast('Enter an amount');
   const loan = state.loans.find((l) => l.id === form.data.loanId);
+  if (form.data.kind === 'card-payment' && loan) {
+    let outstanding = creditOutstanding(state, loan);
+    if (form.data.id) {
+      const old = state.loanPayments.find((p) => p.id === form.data.id);
+      if (old && old.kind === 'card-payment') outstanding += Number(old.amount) || 0;
+      if (old && old.kind === 'card-spend') outstanding -= Number(old.amount) || 0;
+    }
+    if (amount > outstanding) return toast('More than outstanding ' + inr(Math.max(0, outstanding)));
+  }
   if (form.data.kind === 'principal' && loan) {
     let outstanding = goldPrincipalOutstanding(state, loan);
     if (form.data.id) {
@@ -1203,7 +1301,7 @@ function saveLoanPayment() {
   }
   const data = {
     loanId: form.data.loanId, kind: form.data.kind, amount,
-    accountId: form.chips.accountId || null,
+    accountId: form.data.kind === 'card-spend' ? null : (form.chips.accountId || null),
     date: val('f-date') || todayISO(), note: val('f-note')
   };
   if (form.data.id) {
@@ -1212,7 +1310,7 @@ function saveLoanPayment() {
   } else {
     state.loanPayments.push(Object.assign({ id: uid(), created: Date.now(), auto: false }, data));
   }
-  afterSave('Payment saved');
+  afterSave(form.data.kind === 'card-spend' ? 'Spend saved' : 'Payment saved');
 }
 
 /* ---------- Backup / PIN / settings ---------- */
