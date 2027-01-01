@@ -1,4 +1,4 @@
-const CACHE = 'cash-dairy-v9';
+const CACHE = 'cash-dairy-v10';
 const ASSETS = [
   '.',
   'index.html',

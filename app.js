@@ -61,15 +61,110 @@ function defaultState() {
 
 /* ---------- Calculations (pure, unit-tested) ---------- */
 
-function debtEntryAccountEffect(state, entry) {
-  // Returns signed effect on the linked account balance.
-  const person = state.persons.find((p) => p.id === entry.personId);
-  if (!person || !entry.accountId) return 0;
+/* Multi-entry debts: one person, many entries in both directions.
+   New entries use kind 'gave' (money went from me) / 'received' (money came to me).
+   Legacy entries are interpreted from the person's original direction:
+     owed_to_me: 'added' = I gave,    'payment' = I received
+     i_owe:      'added' = I received,'payment' = I gave
+   Legacy opening balance counts the same way (no account effect, as before).
+   Net balance = received - given. Positive = you owe, negative = owes you. */
+function debtEntryDirection(state, entry) {
+  if (entry.kind === 'gave' || entry.kind === 'received') return entry.kind;
+  const person = state.persons.find((x) => x.id === entry.personId);
+  if (!person) return 'received';
+  if (person.direction === 'owed_to_me') return entry.kind === 'added' ? 'gave' : 'received';
+  return entry.kind === 'added' ? 'received' : 'gave';
+}
+function debtEntrySigned(state, entry) {
   const amt = Number(entry.amount) || 0;
-  if (person.direction === 'owed_to_me') {
-    return entry.kind === 'added' ? -amt : amt; // give more / receive payment
+  return debtEntryDirection(state, entry) === 'received' ? amt : -amt;
+}
+function debtEntryAccountEffect(state, entry) {
+  if (!entry.accountId) return 0;
+  return debtEntrySigned(state, entry); // received adds to account, gave deducts
+}
+function personNet(state, personId) {
+  const person = state.persons.find((x) => x.id === personId);
+  if (!person) return 0;
+  let net = 0;
+  const opening = Number(person.opening) || 0;
+  if (opening) net += person.direction === 'owed_to_me' ? -opening : opening;
+  for (const e of state.debtEntries) {
+    if (e.personId === personId) net += debtEntrySigned(state, e);
   }
-  return entry.kind === 'added' ? amt : -amt; // borrow more / repay
+  return round2(net);
+}
+function personOutstanding(state, personId) {
+  return Math.abs(personNet(state, personId));
+}
+function debtTotals(state) {
+  let owedToMe = 0, iOwe = 0;
+  for (const p of state.persons) {
+    const net = personNet(state, p.id);
+    if (net > 0) iOwe += net; else owedToMe += -net;
+  }
+  return { owedToMe: round2(owedToMe), iOwe: round2(iOwe) };
+}
+function debtSummary(state, personId) {
+  const person = state.persons.find((x) => x.id === personId);
+  if (!person) return null;
+  let given = 0, received = 0, count = 0, lastDate = '';
+  const opening = Number(person.opening) || 0;
+  if (opening) {
+    if (person.direction === 'owed_to_me') given += opening; else received += opening;
+  }
+  for (const e of state.debtEntries) {
+    if (e.personId !== personId) continue;
+    count++;
+    if (e.date && e.date > lastDate) lastDate = e.date;
+    if (debtEntryDirection(state, e) === 'received') received += Number(e.amount) || 0;
+    else given += Number(e.amount) || 0;
+  }
+  given = round2(given); received = round2(received);
+  const net = round2(received - given);
+  const balance = Math.abs(net);
+  const settled = net === 0;
+  let progress = 0;
+  if (settled) progress = (given > 0 || received > 0) ? 100 : 0;
+  else if (net > 0) progress = received > 0 ? given / received * 100 : 0;
+  else progress = given > 0 ? received / given * 100 : 0;
+  progress = Math.min(100, Math.max(0, round2(progress)));
+  const date = lastDate || person.date ||
+    (person.created ? todayISO(new Date(person.created)) : '');
+  return {
+    given, received, net, balance, settled, progress,
+    entriesCount: count, lastDate, date, note: person.note || '',
+    direction: net > 0 ? 'i_owe' : net < 0 ? 'owed_to_me' : 'settled',
+    // legacy aliases
+    total: Math.max(given, received),
+    paid: net > 0 ? given : received
+  };
+}
+/* Entries oldest-first with running net balance (opening first if present). */
+function personLedger(state, personId) {
+  const person = state.persons.find((x) => x.id === personId);
+  if (!person) return [];
+  const rows = [];
+  const opening = Number(person.opening) || 0;
+  if (opening) {
+    rows.push({
+      id: null, opening: true,
+      direction: person.direction === 'owed_to_me' ? 'gave' : 'received',
+      amount: opening, date: person.date || (person.created ? todayISO(new Date(person.created)) : ''),
+      note: person.note || 'Opening balance', accountId: null, created: person.created || 0
+    });
+  }
+  for (const e of state.debtEntries) {
+    if (e.personId !== personId) continue;
+    rows.push(Object.assign({}, e, { direction: debtEntryDirection(state, e) }));
+  }
+  rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : (a.created || 0) - (b.created || 0)));
+  let running = 0;
+  for (const r of rows) {
+    running = round2(running + (r.direction === 'received' ? (Number(r.amount) || 0) : -(Number(r.amount) || 0)));
+    r.running = running;
+  }
+  return rows;
 }
 
 function accountBalance(state, accountId) {
@@ -121,57 +216,6 @@ function monthSummary(state, refDate) {
     if (amt > topAmount) { topAmount = amt; topCategory = cat; }
   }
   return { income: round2(income), expense: round2(expense), topCategory, topAmount: round2(topAmount) };
-}
-
-function personOutstanding(state, personId) {
-  const person = state.persons.find((p) => p.id === personId);
-  if (!person) return 0;
-  let out = Number(person.opening) || 0;
-  for (const e of state.debtEntries) {
-    if (e.personId !== personId) continue;
-    out += e.kind === 'added' ? (Number(e.amount) || 0) : -(Number(e.amount) || 0);
-  }
-  return round2(out);
-}
-
-function debtTotals(state) {
-  let owedToMe = 0, iOwe = 0;
-  for (const p of state.persons) {
-    const out = Math.max(0, personOutstanding(state, p.id));
-    if (p.direction === 'owed_to_me') owedToMe += out; else iOwe += out;
-  }
-  return { owedToMe: round2(owedToMe), iOwe: round2(iOwe) };
-}
-
-/* Per-debt card figures: total taken/given, paid so far, balance, progress.
-   Works for legacy persons (opening balance, no date/note) and new debts
-   (person + initial 'added' entry carrying date/note/account). */
-function debtSummary(state, personId) {
-  const person = state.persons.find((p) => p.id === personId);
-  if (!person) return null;
-  let added = 0, paid = 0;
-  let firstAdded = null;
-  for (const e of state.debtEntries) {
-    if (e.personId !== personId) continue;
-    if (e.kind === 'added') {
-      added += Number(e.amount) || 0;
-      if (!firstAdded || e.date < firstAdded.date ||
-          (e.date === firstAdded.date && (e.created || 0) < (firstAdded.created || 0))) firstAdded = e;
-    } else {
-      paid += Number(e.amount) || 0;
-    }
-  }
-  const total = round2((Number(person.opening) || 0) + added);
-  const balance = round2(total - paid);
-  const progress = total > 0 ? Math.min(100, Math.max(0, paid / total * 100)) : 0;
-  const date = person.date || (firstAdded && firstAdded.date) ||
-    (person.created ? todayISO(new Date(person.created)) : '');
-  const note = person.note || (firstAdded && firstAdded.note) || '';
-  return {
-    total, paid: round2(paid), balance,
-    progress: round2(progress), date, note,
-    settled: balance <= 0
-  };
 }
 
 function loanPaidCount(state, loan) {
@@ -290,7 +334,7 @@ function runAutoDeduct(state, today) {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     defaultState, accountBalance, totals, monthSummary, personOutstanding,
-    debtTotals, debtSummary, debtEntryAccountEffect, loanPaidCount, goldPrincipalOutstanding, goldMonthlyInterest,
+    debtTotals, debtSummary, debtEntryAccountEffect, debtEntryDirection, debtEntrySigned, personNet, personLedger, loanPaidCount, goldPrincipalOutstanding, goldMonthlyInterest,
     creditOutstanding, creditAvailable, creditDueAmount,
     loanNextDue, loanRemaining, upcomingDues, runAutoDeduct, todayISO, fmtDate, fmtShortDate
   };
@@ -386,14 +430,13 @@ function activityRow(item) {
     const e = item.ref;
     const person = state.persons.find((p) => p.id === e.personId);
     if (!person) return '';
-    const label = person.direction === 'owed_to_me'
-      ? (e.kind === 'added' ? 'Gave to ' : 'Received from ')
-      : (e.kind === 'added' ? 'Borrowed from ' : 'Paid to ');
+    const dir = debtEntryDirection(state, e);
+    const label = dir === 'gave' ? 'I gave to ' : 'I received from ';
     return `<button class="row-card" data-action="open-person" data-id="${person.id}">
       <span class="avatar blue-bg">👤</span>
       <span class="row-main"><span class="row-title">${label}${esc(person.name)}</span>
       <span class="row-sub">${fmtDate(e.date)}${e.accountId ? ' · ' + esc(accountName(e.accountId)) : ''}${e.note ? ' · ' + esc(e.note) : ''}</span></span>
-      <span class="row-amount">${money(e.amount)}</span></button>`;
+      <span class="row-amount ${dir === 'received' ? 'green' : 'red'}">${dir === 'received' ? '+' : '−'}${money(e.amount)}</span></button>`;
   }
   const p = item.ref;
   const loan = state.loans.find((l) => l.id === p.loanId);
@@ -471,7 +514,10 @@ function renderHome() {
 function renderDebts() {
   const dt = debtTotals(state);
   const receive = debtTab === 'owed_to_me';
-  const people = state.persons.filter((p) => p.direction === debtTab);
+  const people = state.persons.filter((person) => {
+    const d = debtSummary(state, person.id);
+    return d.settled || d.direction === debtTab;
+  });
   return `
   <div class="topbar">
     <div><h1>Debts</h1><div class="sub">Track who owes whom</div></div>
@@ -485,29 +531,35 @@ function renderDebts() {
     <div class="stat-label">${receive ? 'Total still to receive' : 'Total still to give'}</div>
     <div class="debt-summary-amount ${receive ? 'green' : 'red'}">${money(receive ? dt.owedToMe : dt.iOwe)}</div>
   </div>
-  ${people.length ? people.map((p) => {
-    const d = debtSummary(state, p.id);
-    const meta = [d.date ? fmtShortDate(d.date) : '', d.note].filter(Boolean).join(' · ');
+  ${people.length ? people.map((person) => {
+    const d = debtSummary(state, person.id);
+    const meta = d.entriesCount
+      ? `${d.entriesCount} ${d.entriesCount === 1 ? 'entry' : 'entries'}${d.lastDate ? ' · last ' + fmtShortDate(d.lastDate) : ''}`
+      : 'Opening balance';
+    const col1 = receive
+      ? { label: 'Given', value: d.given }
+      : { label: 'Received', value: d.received };
+    const col2 = receive
+      ? { label: 'Received back', value: d.received }
+      : { label: 'Given back', value: d.given };
     return `<div class="card debt-card">
       <div class="debt-card-head">
-        <button class="debt-name" data-action="open-person" data-id="${p.id}">${esc(p.name)}</button>
-        <button class="trash-btn" data-action="delete-person" data-id="${p.id}" aria-label="Delete debt">🗑️</button>
+        <button class="debt-name" data-action="open-person" data-id="${person.id}">${esc(person.name)}</button>
+        <button class="trash-btn" data-action="delete-person" data-id="${person.id}" aria-label="Delete debt">🗑️</button>
       </div>
-      ${meta ? `<div class="debt-meta">${esc(meta)}</div>` : ''}
+      <div class="debt-meta">${esc(meta)}</div>
       <div class="debt-cols">
-        <div class="debt-col"><span class="debt-col-label">Total</span>
-          <span class="debt-col-value">${money(d.total)}</span></div>
-        <div class="debt-col"><span class="debt-col-label">${receive ? 'Received' : 'Given'}</span>
-          <span class="debt-col-value">${money(d.paid)}</span></div>
+        <div class="debt-col"><span class="debt-col-label">${col1.label}</span>
+          <span class="debt-col-value">${money(col1.value)}</span></div>
+        <div class="debt-col"><span class="debt-col-label">${col2.label}</span>
+          <span class="debt-col-value">${money(col2.value)}</span></div>
         <div class="debt-col"><span class="debt-col-label">Balance</span>
-          <span class="debt-col-value ${receive ? 'green' : 'red'}">${money(Math.max(0, d.balance))}</span></div>
+          <span class="debt-col-value ${d.settled ? 'green' : receive ? 'green' : 'red'}">${d.settled ? '✓ Settled' : money(d.balance)}</span></div>
       </div>
-      <div class="progress ${receive ? '' : 'red-bar'}"><div style="width:${d.progress}%"></div></div>
+      <div class="progress"><div style="width:${d.progress}%"></div></div>
       <div class="debt-actions">
-        ${d.settled
-          ? '<span class="settled-tag">✓ Settled</span>'
-          : `<button class="btn debt-pay-btn" data-action="debt-add-payment" data-id="${p.id}">Add payment</button>`}
-        <button class="text-btn" data-action="debt-history" data-id="${p.id}">History</button>
+        <button class="btn debt-pay-btn" data-action="debt-add-entry" data-id="${person.id}">+ Add entry</button>
+        <button class="text-btn" data-action="debt-history" data-id="${person.id}">History</button>
       </div>
     </div>`;
   }).join('')
@@ -637,49 +689,39 @@ function renderAccountDetail(id) {
 }
 
 function renderPersonDetail(id) {
-  const person = state.persons.find((p) => p.id === id);
+  const person = state.persons.find((x) => x.id === id);
   if (!person) { view.detail = null; return renderDebts(); }
-  const out = personOutstanding(state, id);
   const d = debtSummary(state, id);
-  const entries = state.debtEntries.filter((e) => e.personId === id)
-    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.created || 0) - (a.created || 0)));
-  const owed = person.direction === 'owed_to_me';
-  const meta = [d.date ? fmtShortDate(d.date) : '', d.note].filter(Boolean).join(' · ');
+  const ledger = personLedger(state, id).slice().reverse();
+  const netLabel = d.settled ? 'Net balance — settled'
+    : d.net > 0 ? 'Net balance — you owe' : 'Net balance — owes you';
   return `
-  ${backHeader(person.name, owed ? 'To receive' : 'To give')}
-  <div class="card">
-    ${meta ? `<div class="debt-meta" style="margin:0 0 12px">${esc(meta)}</div>` : ''}
-    <div class="stat-label">${owed ? 'Still to receive' : 'Still to give'}</div>
-    <div class="detail-amount ${owed ? 'green' : 'red'}">${money(Math.max(0, out))}</div>
-    <div class="debt-cols" style="margin-top:10px">
-      <div class="debt-col"><span class="debt-col-label">Total</span>
-        <span class="debt-col-value">${money(d.total)}</span></div>
-      <div class="debt-col"><span class="debt-col-label">${owed ? 'Received' : 'Given'}</span>
-        <span class="debt-col-value">${money(d.paid)}</span></div>
-      <div class="debt-col"><span class="debt-col-label">Balance</span>
-        <span class="debt-col-value ${owed ? 'green' : 'red'}">${money(Math.max(0, d.balance))}</span></div>
+  <button class="back-link" data-action="back">‹ Debts</button>
+  <h1 class="person-title">${esc(person.name)}</h1>
+  <div class="card hero person-hero">
+    <div class="label">${netLabel}</div>
+    <div class="amount">${d.settled ? '✓ Settled' : money(d.balance)}</div>
+    <div class="pills">
+      <span class="pill">Received by me ${money(d.received)}</span>
+      <span class="pill">Given by me ${money(d.given)}</span>
     </div>
-    <div class="progress ${owed ? '' : 'red-bar'}"><div style="width:${d.progress}%"></div></div>
   </div>
-  <div class="debt-actions" style="margin:0 2px">
-    ${d.settled
-      ? '<span class="settled-tag">✓ Settled</span>'
-      : `<button class="btn debt-pay-btn" data-action="debt-add-payment" data-id="${id}">Add payment</button>`}
-    <button class="text-btn" data-action="debt-history" data-id="${id}">History</button>
-  </div>
-  <button class="btn dark" data-action="debt-entry" data-id="${id}" data-kind="added">${owed ? 'Give more' : 'Borrow more'}</button>
-  <div class="section-head"><h2>History</h2></div>
-  ${entries.length ? entries.map((e) => {
-    const label = owed
-      ? (e.kind === 'added' ? 'You gave' : 'You received')
-      : (e.kind === 'added' ? 'You borrowed' : 'You paid');
-    return `<button class="row-card" data-action="edit-debt-entry" data-id="${e.id}">
-      <span class="avatar ${e.kind === 'payment' ? 'green-bg' : 'blue-bg'}">${e.kind === 'payment' ? '✓' : '+'}</span>
-      <span class="row-main"><span class="row-title">${label}</span>
-      <span class="row-sub">${fmtDate(e.date)}${e.accountId ? ' · ' + esc(accountName(e.accountId)) : ''}${e.note ? ' · ' + esc(e.note) : ''}</span></span>
-      <span class="row-amount">${money(e.amount)}</span></button>`;
-  }).join('')
-  : '<div class="card empty"><div class="big">🤝</div><h3>No entries yet</h3><p>Payments and new amounts will appear here.</p></div>'}
+  <div class="section-head"><h2>All entries</h2></div>
+  ${ledger.length ? `<div class="card entries-card">${ledger.map((e) => {
+    const rec = e.direction === 'received';
+    const title = `${e.date ? fmtShortDate(e.date) : ''}${e.note ? ' · ' + esc(e.note) : ''}`;
+    const inner = `
+      <span class="row-main"><span class="row-title">${title || (rec ? 'I received' : 'I gave')}</span>
+      <span class="row-sub">${rec ? 'I received' : 'I gave'}${e.accountId ? ' · ' + esc(accountName(e.accountId)) : ''}</span></span>
+      <span class="entry-amount"><span class="${rec ? 'green' : 'red'}">${rec ? '+' : '−'} ${money(e.amount)}</span>
+      <span class="entry-running">Balance ${money(Math.abs(e.running))}${e.running === 0 ? ' · Settled' : e.running > 0 ? ' to give' : ' to receive'}</span></span>`;
+    return e.opening
+      ? `<div class="entry-row">${inner}</div>`
+      : `<button class="entry-row" data-action="edit-debt-entry" data-id="${e.id}">${inner}</button>`;
+  }).join('')}</div>`
+  : '<div class="card empty"><div class="big">🤝</div><h3>No entries yet</h3><p>Add the first entry below.</p></div>'}
+  <button class="btn" data-action="debt-add-entry" data-id="${id}">+ Add entry</button>
+  <p class="hint" style="text-align:center">Every time money moves, add one entry.<br>Balance updates automatically.</p>
   <button class="btn dark" data-action="edit-person" data-id="${id}">Edit person</button>
   <button class="btn danger" data-action="delete-person" data-id="${id}">Delete debt</button>
   `;
@@ -896,44 +938,57 @@ function openAccountForm(existing) {
 }
 
 function openPersonForm(existing) {
-  const p = existing || {};
-  form = { type: 'person', data: { id: p.id || null }, chips: { direction: p.direction || debtTab } };
+  const person = existing || {};
+  form = { type: 'person', data: { id: person.id || null }, chips: {} };
   openSheet(`${sheetHead(existing ? 'Edit person' : 'Add person')}
-    ${textField('f-name', 'Name', p.name, 'e.g. Rahul')}
-    ${chipField('Direction', 'direction', [
-      { value: 'owed_to_me', label: 'They owe me' }, { value: 'i_owe', label: 'I owe them' }
-    ], form.chips.direction)}
-    <div class="field"><label>Opening balance (₹)</label>
-      <input id="f-opening" type="number" inputmode="decimal" min="0" step="any" placeholder="0" value="${p.opening || ''}"></div>
+    ${textField('f-name', 'Name', person.name, 'e.g. Rahul')}
     <button class="btn" data-action="save-person">${existing ? 'Save person' : 'Add person'}</button>`);
 }
 
 function openDebtEntryForm(personId, kind, existing) {
   const e = existing || {};
-  const pid = personId || e.personId || (state.persons[0] && state.persons[0].id);
-  form = { type: 'debt-entry', data: { id: e.id || null },
-    chips: { personId: pid, kind: kind || e.kind || 'added', accountId: e.accountId || '' } };
   if (!state.persons.length) {
-    openSheet(`${sheetHead('Debt entry')}
+    form = { type: 'debt-entry', data: {}, chips: {} };
+    openSheet(`${sheetHead('Add entry')}
       <div class="empty"><div class="big">🤝</div><h3>No debts yet</h3><p>Add a debt first.</p></div>
       <button class="btn" data-action="goto-debts">Add debt</button>`);
     return;
   }
-  const person = state.persons.find((p) => p.id === form.chips.personId);
-  const owed = person && person.direction === 'owed_to_me';
-  openSheet(`${sheetHead(existing ? 'Edit debt entry' : 'Debt entry')}
-    ${chipField('Person', 'personId', state.persons.map((p) => ({ value: p.id, label: p.name })), form.chips.personId)}
-    ${chipField('Type', 'kind', [
-      { value: 'added', label: owed ? 'I gave' : 'I borrowed' },
-      { value: 'payment', label: owed ? 'I received' : 'I paid' }
-    ], form.chips.kind)}
+  const pid = personId || e.personId || state.persons[0].id;
+  const person = state.persons.find((x) => x.id === pid);
+  let dir = kind;
+  if (dir !== 'gave' && dir !== 'received') {
+    dir = existing ? debtEntryDirection(state, e)
+      : debtSummary(state, pid).net > 0 ? 'gave'
+      : debtSummary(state, pid).net < 0 ? 'received'
+      : debtTab === 'i_owe' ? 'received' : 'gave';
+  }
+  const picker = !personId && !existing;
+  form = { type: 'debt-entry', data: { id: e.id || null },
+    chips: { personId: pid, kind: dir, accountId: e.accountId || '' } };
+  const dirOpt = (value, title, sub) => `
+    <button class="chip dir-opt ${dir === value ? 'active' : ''}" data-action="chip" data-name="kind" data-id="${value}">
+      <span class="dir-title">${title}</span><span class="dir-sub">${sub}</span>
+    </button>`;
+  openSheet(`<div class="compact-sheet">${sheetHead(existing ? 'Edit entry' : 'Add entry')}
+    ${picker
+      ? chipField('Person', 'personId', state.persons.map((x) => ({ value: x.id, label: x.name })), pid)
+      : `<p class="debt-direction green">${esc(person ? person.name : '')}</p>`}
+    <div class="dir-options">
+      ${dirOpt('gave', 'I gave', 'Money went from me')}
+      ${dirOpt('received', 'I received', 'Money came to me')}
+    </div>
     ${amountField(e.amount)}
+    ${textField('f-date', 'Date', e.date || todayISO(), '', 'date')}
+    ${textField('f-note', 'Note / purpose (optional)', e.note, 'e.g. Material need')}
     ${chipField('Link to account (optional)', 'accountId', accountOptions(true), form.chips.accountId)}
     <p class="hint">Linking adjusts that account's balance automatically.</p>
-    ${textField('f-date', 'Date', e.date || todayISO(), '', 'date')}
-    ${textField('f-note', 'Note (optional)', e.note, '')}
-    <button class="btn" data-action="save-debt-entry">Save entry</button>
-    ${existing ? '<button class="btn danger" data-action="delete-debt-entry">Delete entry</button>' : ''}`);
+    <div class="btn-row form-actions">
+      <button class="btn dark" data-action="close-sheet">Cancel</button>
+      <button class="btn" data-action="save-debt-entry">Save</button>
+    </div>
+    ${existing ? '<button class="btn danger" data-action="delete-debt-entry">Delete entry</button>' : ''}
+  </div>`);
 }
 
 function openNewDebtForm() {
@@ -955,57 +1010,35 @@ function openNewDebtForm() {
 }
 
 function openDebtPaymentForm(personId) {
-  const person = state.persons.find((p) => p.id === personId);
-  if (!person) return;
-  const d = debtSummary(state, personId);
-  form = { type: 'debt-payment', data: { personId }, chips: { accountId: '' } };
-  openSheet(`${sheetHead('Add payment')}
-    <p class="sub">${esc(person.name)} · Balance ${money(Math.max(0, d.balance))}</p>
-    ${amountField('')}
-    ${textField('f-date', 'Date', todayISO(), '', 'date')}
-    ${chipField('Link to account (optional)', 'accountId', accountOptions(true), form.chips.accountId)}
-    <p class="hint">Linking adjusts that account's balance automatically.</p>
-    ${textField('f-note', 'Note (optional)', '', '')}
-    <div class="btn-row form-actions">
-      <button class="btn dark" data-action="close-sheet">Cancel</button>
-      <button class="btn" data-action="save-debt-payment">Save payment</button>
-    </div>`);
+  openDebtEntryForm(personId, null, null);
 }
 
 function openDebtHistory(personId) {
-  const person = state.persons.find((p) => p.id === personId);
+  const person = state.persons.find((x) => x.id === personId);
   if (!person) return;
-  const owed = person.direction === 'owed_to_me';
   const d = debtSummary(state, personId);
-  const entries = state.debtEntries.filter((e) => e.personId === personId)
-    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.created || 0) - (a.created || 0)));
+  const ledger = personLedger(state, personId).slice().reverse();
   form = { type: 'debt-history', data: { personId }, chips: {} };
-  const openingRow = (Number(person.opening) || 0) > 0 ? `
-    <div class="history-row">
-      <span class="avatar blue-bg">+</span>
-      <span class="row-main"><span class="row-title">${owed ? 'You gave' : 'You borrowed'}</span>
-      <span class="row-sub">${d.date ? fmtShortDate(d.date) : ''}${person.note ? ' · ' + esc(person.note) : ''}</span></span>
-      <span class="row-amount">${money(person.opening)}</span>
-    </div>` : '';
   openSheet(`${sheetHead('History')}
-    <p class="sub">${esc(person.name)} · Total ${money(d.total)} · ${owed ? 'Received' : 'Given'} ${money(d.paid)} · Balance ${money(Math.max(0, d.balance))}</p>
+    <p class="sub">${esc(person.name)} · Received ${money(d.received)} · Given ${money(d.given)} · Balance ${d.settled ? '✓ Settled' : money(d.balance)}</p>
     <div style="margin-top:14px">
-    ${entries.length || openingRow ? entries.map((e) => {
-      const label = owed
-        ? (e.kind === 'added' ? 'You gave' : 'You received')
-        : (e.kind === 'added' ? 'You borrowed' : 'You paid');
-      return `<div class="history-row">
-        <button class="history-main" data-action="edit-debt-entry" data-id="${e.id}">
-          <span class="avatar ${e.kind === 'payment' ? 'green-bg' : 'blue-bg'}">${e.kind === 'payment' ? '✓' : '+'}</span>
-          <span class="row-main"><span class="row-title">${label}</span>
-          <span class="row-sub">${fmtShortDate(e.date)}${e.accountId ? ' · ' + esc(accountName(e.accountId)) : ''}${e.note ? ' · ' + esc(e.note) : ''}</span></span>
-          <span class="row-amount">${money(e.amount)}</span>
-        </button>
-        <button class="trash-btn" data-action="delete-history-entry" data-id="${e.id}" aria-label="Delete entry">🗑️</button>
-      </div>`;
-    }).join('') + openingRow
-    : '<div class="empty"><div class="big">🤝</div><h3>No entries yet</h3><p>Payments will appear here.</p></div>'}
+    ${ledger.length ? ledger.map((e) => {
+      const rec = e.direction === 'received';
+      const inner = `
+        <span class="avatar ${rec ? 'green-bg' : 'red-bg'}">${rec ? '+' : '−'}</span>
+        <span class="row-main"><span class="row-title">${rec ? 'I received' : 'I gave'}${e.note ? ' · ' + esc(e.note) : ''}</span>
+        <span class="row-sub">${e.date ? fmtShortDate(e.date) : ''}${e.accountId ? ' · ' + esc(accountName(e.accountId)) : ''} · Balance ${money(Math.abs(e.running))}</span></span>
+        <span class="row-amount ${rec ? 'green' : 'red'}">${rec ? '+' : '−'}${money(e.amount)}</span>`;
+      return e.opening
+        ? `<div class="history-row">${inner}</div>`
+        : `<div class="history-row">
+            <button class="history-main" data-action="edit-debt-entry" data-id="${e.id}">${inner}</button>
+            <button class="trash-btn" data-action="delete-history-entry" data-id="${e.id}" aria-label="Delete entry">🗑️</button>
+          </div>`;
+    }).join('')
+    : '<div class="empty"><div class="big">🤝</div><h3>No entries yet</h3><p>Entries will appear here.</p></div>'}
     </div>
+    <button class="btn" data-action="debt-add-entry" data-id="${personId}">+ Add entry</button>
     <button class="btn dark" data-action="close-sheet">Close</button>`);
 }
 
@@ -1169,34 +1202,30 @@ function saveAccount() {
 function savePerson() {
   const name = val('f-name');
   if (!name) return toast('Enter name');
-  const data = { name, direction: form.chips.direction, opening: Math.max(0, numVal('f-opening')) };
-  if (form.data.id) Object.assign(state.persons.find((p) => p.id === form.data.id), data);
-  else state.persons.push(Object.assign({ id: uid(), created: Date.now() }, data));
-  debtTab = data.direction;
+  if (form.data.id) {
+    state.persons.find((x) => x.id === form.data.id).name = name;
+  } else {
+    state.persons.push({ id: uid(), created: Date.now(), name, direction: debtTab, opening: 0 });
+  }
   afterSave('Person saved');
 }
+
 function saveDebtEntry() {
   const amount = numVal('f-amount');
   if (amount <= 0) return toast('Enter an amount');
-  const personId = form.chips.personId;
-  const kind = form.chips.kind;
-  if (kind === 'payment') {
-    let outstanding = personOutstanding(state, personId);
-    if (form.data.id) {
-      const old = state.debtEntries.find((e) => e.id === form.data.id);
-      if (old && old.kind === 'payment') outstanding += Number(old.amount) || 0;
-      if (old && old.kind === 'added') outstanding -= Number(old.amount) || 0;
-    }
-    if (amount > outstanding) return toast('Payment is more than outstanding ' + inr(outstanding));
-  }
   const data = {
-    personId, kind, amount, accountId: form.chips.accountId || null,
+    personId: form.chips.personId,
+    kind: form.chips.kind === 'gave' ? 'gave' : 'received',
+    amount, accountId: form.chips.accountId || null,
     date: val('f-date') || todayISO(), note: val('f-note')
   };
-  if (form.data.id) Object.assign(state.debtEntries.find((e) => e.id === form.data.id), data);
+  if (form.data.id) Object.assign(state.debtEntries.find((x) => x.id === form.data.id), data);
   else state.debtEntries.push(Object.assign({ id: uid(), created: Date.now() }, data));
+  const net = personNet(state, data.personId);
+  if (net !== 0) debtTab = net > 0 ? 'i_owe' : 'owed_to_me';
   afterSave('Entry saved');
 }
+
 function saveNewDebt() {
   const name = val('f-name');
   if (!name) return toast('Enter person name');
@@ -1205,31 +1234,27 @@ function saveNewDebt() {
   const direction = form.data.direction === 'i_owe' ? 'i_owe' : 'owed_to_me';
   const date = val('f-date') || todayISO();
   const note = val('f-note');
-  const person = {
-    id: uid(), created: Date.now(), name, direction, opening: 0, date, note
-  };
-  state.persons.push(person);
+  // One person = one record: reuse an existing person with the same name.
+  let person = state.persons.find((x) => x.name.trim().toLowerCase() === name.trim().toLowerCase());
+  if (!person) {
+    person = { id: uid(), created: Date.now(), name, direction, opening: 0, date, note };
+    state.persons.push(person);
+  }
   state.debtEntries.push({
-    id: uid(), created: Date.now(), personId: person.id, kind: 'added', amount,
+    id: uid(), created: Date.now(), personId: person.id,
+    kind: direction === 'i_owe' ? 'received' : 'gave', amount,
     accountId: form.chips.accountId || null, date, note
   });
-  debtTab = direction;
+  const net = personNet(state, person.id);
+  debtTab = net > 0 ? 'i_owe' : net < 0 ? 'owed_to_me' : direction;
   view = { tab: 'debts', detail: null };
   afterSave('Debt saved');
 }
+
 function saveDebtPayment() {
-  const amount = numVal('f-amount');
-  if (amount <= 0) return toast('Enter an amount');
-  const personId = form.data.personId;
-  const outstanding = personOutstanding(state, personId);
-  if (amount > outstanding) return toast('Payment is more than balance ' + inr(Math.max(0, outstanding)));
-  state.debtEntries.push({
-    id: uid(), created: Date.now(), personId, kind: 'payment', amount,
-    accountId: form.chips.accountId || null,
-    date: val('f-date') || todayISO(), note: val('f-note')
-  });
-  afterSave('Payment saved');
+  saveDebtEntry();
 }
+
 function saveLoan() {
   const name = val('f-name');
   const loanType = form.data.loanType;
@@ -1488,7 +1513,8 @@ if (typeof document !== 'undefined') document.addEventListener('click', async (e
       closeSheet(); view = { tab: 'debts', detail: null }; render(); break;
     case 'add-person':
     case 'add-debt': openNewDebtForm(); break;
-    case 'debt-add-payment': openDebtPaymentForm(id); break;
+    case 'debt-add-payment':
+    case 'debt-add-entry': openDebtEntryForm(id, null, null); break;
     case 'debt-history': openDebtHistory(id); break;
     case 'delete-history-entry': {
       const entry = state.debtEntries.find((x) => x.id === id);
@@ -1499,11 +1525,11 @@ if (typeof document !== 'undefined') document.addEventListener('click', async (e
       break;
     }
     case 'edit-person': openPersonForm(state.persons.find((p) => p.id === id)); break;
-    case 'add-debt-entry': openDebtEntryForm(null, 'added'); break;
-    case 'debt-entry': openDebtEntryForm(id, el.dataset.kind); break;
+    case 'add-debt-entry': openDebtEntryForm(null, null, null); break;
+    case 'debt-entry': openDebtEntryForm(id, el.dataset.kind || null, null); break;
     case 'edit-debt-entry': {
       const e = state.debtEntries.find((x) => x.id === id);
-      if (e) openDebtEntryForm(e.personId, e.kind, e);
+      if (e) openDebtEntryForm(e.personId, null, e);
       break;
     }
     case 'add-loan-choose': openLoanChoose(); break;
@@ -1524,11 +1550,6 @@ if (typeof document !== 'undefined') document.addEventListener('click', async (e
       const parent = el.parentElement;
       parent.querySelectorAll('.chip').forEach((c) => c.classList.remove('active'));
       el.classList.add('active');
-      if (form.type === 'debt-entry' && el.dataset.name === 'personId') {
-        const keep = Object.assign({}, form.chips);
-        openDebtEntryForm(id, keep.kind);
-        form.chips.accountId = keep.accountId;
-      }
       break;
     }
     case 'save-transaction': saveTransaction(); break;
